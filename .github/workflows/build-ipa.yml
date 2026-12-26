@@ -4,11 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label: xcode-27 (Xcode 27.x / iOS 27 SDK) or macos-26 (Xcode 26.x fallback)"
+        description: "Runner label: xcode-27 (Xcode 27.x / iOS 27 SDK), macos-26 (Xcode 26.x fallback), or macos-26-intel (Intel fallback)"
         type: choice
         options:
           - xcode-27
           - macos-26
+          - macos-26-intel
         default: xcode-27
       deployment_target:
         description: "IPHONEOS_DEPLOYMENT_TARGET override (empty = project value 27.0; use 26.0 with macos-26)"
@@ -37,7 +38,7 @@ jobs:
 
       - name: Select Xcode and show toolchain
         run: |
-          if [ "${{ inputs.runner }}" = "macos-26" ]; then
+          if [[ "${{ inputs.runner }}" == macos-26* ]]; then
             if [ -d /Applications/Xcode_26.6.app ]; then
               sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
             fi
