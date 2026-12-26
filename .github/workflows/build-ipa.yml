@@ -2,33 +2,49 @@ name: Build unsigned IPA - Terminus PR 15
 
 on:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Runner label: xcode-27 (Xcode 27.x / iOS 27 SDK) or macos-26 (Xcode 26.x fallback)"
+        type: choice
+        options:
+          - xcode-27
+          - macos-26
+        default: xcode-27
+      deployment_target:
+        description: "IPHONEOS_DEPLOYMENT_TARGET override (empty = project value 27.0; use 26.0 with macos-26)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
 
 concurrency:
-  group: build-ipa-${{ github.ref }}
+  group: build-ipa-${{ github.ref }}-${{ inputs.runner }}-${{ inputs.deployment_target }}
   cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Terminus + Demo (unsigned)
-    runs-on: xcode-27
+    name: Build Terminus + Demo (unsigned) [${{ inputs.runner }}]
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 90
+
+    env:
+      DEPLOYMENT_TARGET_OVERRIDE: ${{ inputs.deployment_target }}
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Show toolchain
+      - name: Select Xcode and show toolchain
         run: |
-          xcodebuild -version
-          xcrun --sdk iphoneos --show-sdk-version
-
-      - name: Select Xcode 27.2 if available
-        run: |
-          if [ -d /Applications/Xcode_27.2.app ]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          if [ "${{ inputs.runner }}" = "macos-26" ]; then
+            if [ -d /Applications/Xcode_26.6.app ]; then
+              sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+            fi
+          else
+            if [ -d /Applications/Xcode_27.2.app ]; then
+              sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+            fi
           fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
@@ -41,6 +57,10 @@ jobs:
       - name: Build Terminus.app (unsigned)
         run: |
           set -o pipefail
+          EXTRA=()
+          if [ -n "$DEPLOYMENT_TARGET_OVERRIDE" ]; then
+            EXTRA+=("IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET_OVERRIDE")
+          fi
           xcodebuild \
             -project Terminus.xcodeproj \
             -target Terminus \
@@ -54,6 +74,7 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
+            "${EXTRA[@]}" \
             CONFIGURATION_BUILD_DIR="$PWD/build/terminus" \
             OBJROOT="$PWD/build/obj-terminus" \
             build 2>&1 | tee build-terminus.log
@@ -61,6 +82,10 @@ jobs:
       - name: Build Demo.app (unsigned)
         run: |
           set -o pipefail
+          EXTRA=()
+          if [ -n "$DEPLOYMENT_TARGET_OVERRIDE" ]; then
+            EXTRA+=("IPHONEOS_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET_OVERRIDE")
+          fi
           xcodebuild \
             -project demo/Demo.xcodeproj \
             -target Demo \
@@ -75,6 +100,7 @@ jobs:
             CODE_SIGN_STYLE=Manual \
             DEVELOPMENT_TEAM="" \
             PROVISIONING_PROFILE_SPECIFIER="" \
+            "${EXTRA[@]}" \
             CONFIGURATION_BUILD_DIR="$PWD/build/demo" \
             OBJROOT="$PWD/build/obj-demo" \
             build 2>&1 | tee build-demo.log
