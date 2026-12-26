@@ -1,4 +1,4 @@
-name: Build unsigned IPA (PR #15)
+name: Build unsigned IPA - Terminus PR 15
 
 on:
   workflow_dispatch:
