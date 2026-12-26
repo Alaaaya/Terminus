@@ -15,6 +15,7 @@ struct ContentView: View {
     }
 
     @State private var phase: Phase = .idle
+    @State private var failureDetail = ""
 
     private var title: String {
         switch phase {
@@ -47,6 +48,14 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .disabled(!isEnabled)
+            if phase == .failed && !failureDetail.isEmpty {
+                Text(failureDetail)
+                    .font(.footnote.monospaced())
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                    .padding(.top, 12)
+            }
             Spacer()
         }
         .navigationTitle("Demo")
@@ -71,6 +80,7 @@ struct ContentView: View {
                 if let mapped = Phase(rawValue: Int(newPhase.rawValue)) {
                     phase = mapped
                     if mapped == .failed {
+                        failureDetail = Self.readFailureDetail()
                         UIApplication.shared.isIdleTimerDisabled = false
                     } else if mapped == .done {
                         // Drop to the Home Screen so the SpringBoard overlay
@@ -87,5 +97,19 @@ struct ContentView: View {
                 }
             }
         }
+    }
+
+    private static func readFailureDetail() -> String {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return ""
+        }
+        let path = docs.appendingPathComponent("Demo.log")
+        guard let text = try? String(contentsOf: path, encoding: .utf8) else {
+            return "Demo.log not found"
+        }
+        let lines = text.split(whereSeparator: \.isNewline)
+            .map { String($0).trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+        return lines.last ?? "Demo.log is empty"
     }
 }
