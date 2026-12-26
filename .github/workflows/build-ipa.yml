@@ -1,0 +1,153 @@
+name: Build unsigned IPA (PR #15)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Terminus + Demo (unsigned)
+    runs-on: xcode-27
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Select Xcode 27.2 if available
+        run: |
+          if [ -d /Applications/Xcode_27.2.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Static audits
+        run: |
+          python3 tests/audit_static.py
+          python3 demo/tests/audit_static.py
+
+      - name: Build Terminus.app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Terminus.xcodeproj \
+            -target Terminus \
+            -configuration Release \
+            -sdk iphoneos \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/terminus" \
+            OBJROOT="$PWD/build/obj-terminus" \
+            build 2>&1 | tee build-terminus.log
+
+      - name: Build Demo.app (unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project demo/Demo.xcodeproj \
+            -target Demo \
+            -configuration Release \
+            -sdk iphoneos \
+            ARCHS=arm64e \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM="" \
+            PROVISIONING_PROFILE_SPECIFIER="" \
+            CONFIGURATION_BUILD_DIR="$PWD/build/demo" \
+            OBJROOT="$PWD/build/obj-demo" \
+            build 2>&1 | tee build-demo.log
+
+      - name: Package and verify IPAs
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          : > dist/SHA256SUMS.txt
+
+          package() {
+            name="$1"
+            app="$2"
+            exe="$3"
+            test -d "$app" || { echo "ERROR: missing app at $app"; exit 1; }
+
+            work="$PWD/build/pkg-$name"
+            rm -rf "$work"
+            mkdir -p "$work/Payload"
+            cp -R "$app" "$work/Payload/"
+
+            ipa="$PWD/dist/${name}-pr15-unsigned.ipa"
+            (cd "$work" && zip -qry "$ipa" Payload)
+
+            echo "=== $ipa ==="
+            unzip -t "$ipa"
+            rm -rf "$PWD/build/verify-$name"
+            mkdir -p "$PWD/build/verify-$name"
+            unzip -q "$ipa" -d "$PWD/build/verify-$name"
+            out="$PWD/build/verify-$name/Payload/$(basename "$app")"
+
+            echo "--- Info.plist ---"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$out/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$out/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$out/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$out/Info.plist"
+            /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$out/Info.plist" || true
+            echo "--- executable ---"
+            lipo -info "$out/$exe"
+            file "$out/$exe"
+            echo "--- codesign (expected unsigned) ---"
+            codesign -dv "$out" 2>&1 || true
+            echo "--- package contents ---"
+            find "$out" -maxdepth 2 -mindepth 1 | sort | sed "s|$out|Payload/$(basename "$app")|"
+            echo "--- size / sha256 ---"
+            stat -f '%z bytes' "$ipa"
+            shasum -a 256 "$ipa" | tee -a dist/SHA256SUMS.txt
+            echo
+          }
+
+          package Terminus "$PWD/build/terminus/Terminus.app" Terminus
+          package Demo "$PWD/build/demo/Demo.app" Demo
+
+          echo "=== SHA256SUMS ==="
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload IPAs
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminus-pr15-unsigned-ipas
+          path: |
+            dist/*.ipa
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: |
+            build-terminus.log
+            build-demo.log
+          if-no-files-found: ignore
+          retention-days: 7
