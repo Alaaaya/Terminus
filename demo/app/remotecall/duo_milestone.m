@@ -977,39 +977,131 @@ allproc:
     return NO;
 }
 
+/* Resolve a process by name from the PID hash table.  The iPhone16,2 /
+ * 24A446 allproc slot is not known exactly, while the PID hash descriptor
+ * below has already been verified on-device.  Read the complete bucket
+ * array in one worker read, then walk every bucket's p_hash chain. */
+static BOOL RCResolveProcByHashName(const char *wanted, uint64_t slide,
+                                    uint64_t *procOut, pid_t *pidOut,
+                                    NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    uint64_t descriptor = 0;
+    if (!RCRead64(o->pid_hash_descriptor + slide, &descriptor, error,
+                  @"PID hash descriptor")) return NO;
+    unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
+    if (shift < 32 || shift > 63) {
+        if (error) *error = RCError(21, @"invalid PID hash shift");
+        return NO;
+    }
+    uint64_t mask = UINT64_MAX >> shift;
+    if (mask < 7 || mask > 0x1ff || (mask & (mask + 1)) != 0) {
+        if (error) *error = RCError(22, @"invalid PID hash mask");
+        return NO;
+    }
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    if (!RCIsKernelPointer(table)) {
+        if (error) *error = RCError(23, @"unsafe PID hash table");
+        return NO;
+    }
+    uint64_t buckets[512] = {0};
+    size_t bucketCount = (size_t)mask + 1;
+    if (!RCRead(table, buckets, bucketCount * sizeof(uint64_t),
+                error, @"PID hash bucket table")) return NO;
+
+    unsigned visited = 0;
+    for (size_t bucket = 0; bucket < bucketCount; ++bucket) {
+        uint64_t rawLink = buckets[bucket];
+        for (unsigned chain = 0; chain < 64 && rawLink; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            if (!RCIsKernelPointer(link) ||
+                link < o->proc_pid_hash_link) break;
+            uint64_t proc = link - o->proc_pid_hash_link;
+            ++visited;
+            char name[17] = {0};
+            uint32_t pid = 0;
+            NSError *fieldError = nil;
+            if (RCRead(proc + o->proc_name, name, sizeof(name) - 1,
+                       &fieldError, @"PID hash proc.p_comm") &&
+                RCRead32(proc + o->proc_pid, &pid, &fieldError,
+                         @"PID hash proc.p_pid") &&
+                strncmp(name, wanted, sizeof(name) - 1) == 0) {
+                RCLog(gRCProcFindLogger,
+                      @"RC DUO PROC-FIND name_hash_hit wanted=%s pid=%u proc=0x%016llx bucket=%zu chain=%u",
+                      wanted, pid, (unsigned long long)proc,
+                      bucket, chain);
+                *procOut = proc;
+                if (pidOut) *pidOut = (pid_t)pid;
+                return YES;
+            }
+            NSError *nextError = nil;
+            if (!RCRead64(link, &rawLink, &nextError,
+                          @"PID hash next")) break;
+        }
+    }
+    RCLog(gRCProcFindLogger,
+          @"RC DUO PROC-FIND name_hash_miss wanted=%s buckets=%zu visited=%u",
+          wanted, bucketCount, visited);
+    if (error) *error = RCError(24, [NSString stringWithFormat:
+        @"process %s was absent from PID hash", wanted]);
+    return NO;
+}
+
+static pid_t RCLivePIDByName(const char *wanted) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || len == 0 ||
+        len > 4 * 1024 * 1024) return -1;
+    void *buf = malloc(len);
+    if (!buf) return -1;
+    if (sysctl(mib, 4, buf, &len, NULL, 0) != 0) {
+        free(buf);
+        return -1;
+    }
+    pid_t found = -1;
+    size_t count = len / sizeof(struct kinfo_proc);
+    struct kinfo_proc *kp = (struct kinfo_proc *)buf;
+    for (size_t i = 0; i < count; ++i) {
+        if (strncmp(kp[i].kp_proc.p_comm, wanted, 16) == 0) {
+            found = kp[i].kp_proc.p_pid;
+            break;
+        }
+    }
+    free(buf);
+    return found;
+}
+
 static BOOL RCResolveProcByName(const char *wanted, uint64_t slide,
                                 uint64_t *procOut, pid_t *pidOut,
                                 NSError **error) {
-    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
-    uint64_t raw = 0;
-    if (!wanted || !*wanted ||
-        !RCRead64(o->allproc + slide, &raw, error,
-                  @"allproc.lh_first")) return NO;
-    uint64_t proc = RCPointerForAccess(raw);
-    for (unsigned index = 0; index < 4096 && RCIsKernelPointer(proc);
-         ++index) {
-        char name[17] = {0};
-        uint32_t pid = 0;
-        if (!RCRead(proc + o->proc_name, name, sizeof(name) - 1, error,
-                    @"proc.p_comm") ||
-            !RCRead32(proc + o->proc_pid, &pid, error, @"proc.p_pid")) {
-            return NO;
-        }
-        if (strncmp(name, wanted, sizeof(name) - 1) == 0) {
-            *procOut = proc;
-            if (pidOut) *pidOut = (pid_t)pid;
+    if (!wanted || !*wanted) {
+        if (error) *error = RCError(24, @"invalid process name");
+        return NO;
+    }
+    /* Prefer the public process list to get SpringBoard's PID, then use the
+     * already verified PID hash lookup.  This avoids allproc entirely. */
+    pid_t livePid = RCLivePIDByName(wanted);
+    if (livePid > 1) {
+        NSError *pidError = nil;
+        if (RCResolveProcByPID(livePid, slide, procOut, &pidError)) {
+            RCLog(gRCProcFindLogger,
+                  @"RC DUO PROC-FIND name_live_hit wanted=%s pid=%d proc=0x%016llx source=kern.proc.all",
+                  wanted, livePid, (unsigned long long)*procOut);
+            if (pidOut) *pidOut = livePid;
             return YES;
         }
-        if (!RCRead64(proc + o->proc_list_next, &raw, error,
-                      @"proc.p_list.le_next")) return NO;
-        if (!raw) break;
-        uint64_t next = RCPointerForAccess(raw);
-        if (next == proc) break;
-        proc = next;
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND name_live_miss wanted=%s pid=%d source=kern.proc.all err=%@",
+              wanted, livePid,
+              pidError.localizedDescription ?: @"?");
+    } else {
+        RCLog(gRCProcFindLogger,
+              @"RC DUO PROC-FIND name_live_unavailable wanted=%s source=kern.proc.all",
+              wanted);
     }
-    if (error) *error = RCError(24, [NSString stringWithFormat:
-        @"process %s was absent from allproc", wanted]);
-    return NO;
+    /* Sandboxed launch may hide other processes from kern.proc.all.  Fall
+     * back to a bounded walk of the PID hash chains when the fast path is
+     * unavailable. */
+    return RCResolveProcByHashName(wanted, slide, procOut, pidOut, error);
 }
 
 static _Atomic int32_t gRCDuoTargetPIDOverride = -1;
@@ -9672,16 +9764,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         !RCResolvePortKobject(selfTask, selfThreadMach, &selfThread,
                               &operationError)) goto cleanup;
 
-    if (RCTargetPIDFromArguments() <= 1) {
-        char targetName[17] = {0};
-        if (!RCRead(targetProc + o->proc_name, targetName, sizeof(targetName) - 1,
-                    &operationError, @"SpringBoard proc name") ||
-            strcmp(targetName, "SpringBoard") != 0) {
-            if (!operationError) operationError = RCError(40,
-                @"kernel PID hash did not resolve SpringBoard");
-            goto cleanup;
-        }
-    }
+    /* No separate p_comm recheck is needed here: a named lookup already
+     * matched p_comm, and an explicit PID target follows the caller's PID. */
     targetListHead = targetTask + o->task_threads;
     if (!RCReadPointer(targetListHead, &targetThread,
                        &operationError, @"SpringBoard first thread")) {
