@@ -11456,6 +11456,15 @@ static BOOL RCDuoPatchDylibTeamID(const uint8_t *payload, size_t payloadSize,
     return YES;
 }
 
+static BOOL RCDuoKernelVAReadable(uint64_t va) {
+    if (!RCIsKernelPointer(RCPointerForAccess(va))) return NO;
+    uint64_t pa = 0, alias = 0;
+    uint64_t kernelPmap = UINT64_C(0xfffffff00b33cb90) +
+        krw_info().kernelSlide;
+    NSError *error = nil;
+    return RCDuoWalkPmapVA(kernelPmap, va, &pa, &alias, NULL, &error);
+}
+
 static void RCDuoReadDylibTeamID(const uint8_t *payload, size_t payloadSize,
                                  char *out, size_t outSize,
                                  krw_log_block_t logger) {
@@ -11857,42 +11866,62 @@ static BOOL RCDuoInjectDylibBodyLocal(
             &operationError, @"team patch p_textvp");
     if (teamReadOK) {
         vnodeAddr = RCPointerForAccess(rawTextvp);
-        if (!RCIsKernelPointer(vnodeAddr)) teamReadOK = NO;
+        if (!RCIsKernelPointer(vnodeAddr) ||
+            !RCDuoKernelVAReadable(vnodeAddr)) teamReadOK = NO;
+        RCLog(logger,
+              @"RC DUO INJECT team_patch step=p_textvp raw=0x%016llx canon=0x%016llx ok=%d",
+              (unsigned long long)rawTextvp,
+              (unsigned long long)vnodeAddr, teamReadOK);
     }
     if (teamReadOK) {
         teamReadOK = RCRead64(vnodeAddr + 0x78, &rawUbcInfo,
                               &operationError, @"team patch vnode ubc");
-    }
-    if (teamReadOK) {
-        ubcAddr = RCPointerForAccess(rawUbcInfo);
-        if (!RCIsKernelPointer(ubcAddr)) teamReadOK = NO;
+        ubcAddr = teamReadOK ? RCPointerForAccess(rawUbcInfo) : 0;
+        if (teamReadOK && (!RCIsKernelPointer(ubcAddr) ||
+                           !RCDuoKernelVAReadable(ubcAddr))) teamReadOK = NO;
+        RCLog(logger,
+              @"RC DUO INJECT team_patch step=vnode_ubc raw=0x%016llx canon=0x%016llx ok=%d",
+              (unsigned long long)rawUbcInfo,
+              (unsigned long long)ubcAddr, teamReadOK);
     }
     if (teamReadOK) {
         teamReadOK = RCRead64(ubcAddr + 0x50, &rawCsBlobs,
                               &operationError, @"team patch ubc cs_blobs");
-    }
-    if (teamReadOK) {
-        csBlobAddr = RCPointerForAccess(rawCsBlobs);
-        if (!RCIsKernelPointer(csBlobAddr)) teamReadOK = NO;
+        csBlobAddr = teamReadOK ? RCPointerForAccess(rawCsBlobs) : 0;
+        if (teamReadOK && (!RCIsKernelPointer(csBlobAddr) ||
+                           !RCDuoKernelVAReadable(csBlobAddr))) teamReadOK = NO;
+        RCLog(logger,
+              @"RC DUO INJECT team_patch step=ubc_csblob raw=0x%016llx canon=0x%016llx ok=%d",
+              (unsigned long long)rawCsBlobs,
+              (unsigned long long)csBlobAddr, teamReadOK);
     }
     if (teamReadOK) {
         teamReadOK = RCRead(csBlobAddr, csBlobBytes, sizeof(csBlobBytes),
                             &operationError, @"team patch cs_blob scan");
+        RCLog(logger, @"RC DUO INJECT team_patch step=cs_blob_bytes ok=%d",
+              teamReadOK);
     }
     /* Locate the CodeDirectory pointer inside struct cs_blob by looking for
-     * the CSMAGIC_CODEDIRECTORY header at each pointer-sized slot. */
+     * the CSMAGIC_CODEDIRECTORY header at each pointer-sized slot.  Never
+     * dereference a candidate that the kernel pmap does not map (random
+     * cdhash bytes can look like canonical kernel pointers). */
     for (uint32_t off = 0; teamReadOK && off + 8 <= sizeof(csBlobBytes) &&
          !cdAddr; off += 8) {
+        if (off == 0x58 || off == 0x60 || off == 0x68) continue;
         uint64_t rawCandidate = 0;
         memcpy(&rawCandidate, csBlobBytes + off, 8);
         uint64_t candidate = RCPointerForAccess(rawCandidate);
         if (!RCIsKernelPointer(candidate)) continue;
+        if (!RCDuoKernelVAReadable(candidate)) continue;
         uint8_t magic[4] = {0};
         teamScanError = nil;
         if (RCRead(candidate, magic, sizeof(magic), &teamScanError,
                    @"team patch cd magic") &&
             RCDuoBE32(magic) == 0xfade0c02u) {
             cdAddr = candidate;
+            RCLog(logger,
+                  @"RC DUO INJECT team_patch step=cd_found off=0x%x addr=0x%016llx",
+                  off, (unsigned long long)cdAddr);
         }
     }
     if (teamReadOK && !cdAddr) teamReadOK = NO;
