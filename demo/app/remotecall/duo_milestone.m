@@ -12046,8 +12046,10 @@ static BOOL RCDuoInjectDylibBodyLocal(
                         RCReadPointer(targetTask2 + o->task_map, &vmMap,
                                       &operationError, @"probe vm_map")) {
                         uint64_t first = 0, altFirst = 0;
-                        RCReadPointer(vmMap + 0x0, &first, NULL);
-                        RCReadPointer(vmMap + 0x8, &altFirst, NULL);
+                        RCReadPointer(vmMap + 0x0, &first, NULL,
+                                      @"probe vm first");
+                        RCReadPointer(vmMap + 0x8, &altFirst, NULL,
+                                      @"probe vm alt first");
                         uint64_t cursor = first;
                         for (unsigned attempt = 0; attempt < 2 && !entry; ++attempt) {
                             if (attempt) cursor = altFirst;
