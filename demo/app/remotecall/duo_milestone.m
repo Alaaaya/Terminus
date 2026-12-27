@@ -11801,23 +11801,18 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         if (!nextThread || nextThread == scanThread) break;
         scanThread = nextThread;
     }
-    if (runnableThread) {
-        selectedThread = runnableThread;
-        selectedPrev = runnablePrev;
-        selectedCtid = runnableCtid;
-        selectedState = runnableState;
-        selectedScore = 3;
-        targetPick = "latest-runnable";
-        RCLog(logger,
-              @"RC DUO THREADS latest_runnable index=%u thread=0x%016llx ctid=0x%x state=0x%x",
-              runnableIndex, (unsigned long long)runnableThread,
-              runnableCtid, runnableState);
-    } else if (timerReportThread) {
+    /* UAF fix: a TH_RUN thread can exit mid-injection, so its element is
+     * freed before the AST write and the zone trips "element modified after
+     * free".  Parked timer-armed waiters are stable (they only wake to
+     * service a pending AST_GUARD then re-wait) and, per run data, DO fire
+     * the first trap.  Prefer timer-report > timer-plain/armed, and treat a
+     * runnable thread as an absolute last resort only when no waiter exists. */
+    if (timerReportThread) {
         selectedThread = timerReportThread;
         selectedPrev = timerReportPrev;
         selectedCtid = timerReportCtid;
         selectedState = timerReportState;
-        selectedScore = 2;
+        selectedScore = 3;
         targetPick = "latest-timer-report";
         RCLog(logger,
               @"RC DUO THREADS latest_timer index=%u report=1 thread=0x%016llx ctid=0x%x state=0x%x",
@@ -11836,6 +11831,17 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
               plain ? timerPlainIndex : timerIndex,
               (unsigned long long)selectedThread, selectedCtid,
               selectedState);
+    } else if (runnableThread) {
+        selectedThread = runnableThread;
+        selectedPrev = runnablePrev;
+        selectedCtid = runnableCtid;
+        selectedState = runnableState;
+        selectedScore = 1;
+        targetPick = "latest-runnable-last-resort";
+        RCLog(logger,
+              @"RC DUO THREADS latest_runnable index=%u thread=0x%016llx ctid=0x%x state=0x%x",
+              runnableIndex, (unsigned long long)runnableThread,
+              runnableCtid, runnableState);
     }
     if (!selectedThread) {
         selectedThread = firstThread;
