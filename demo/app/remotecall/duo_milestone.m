@@ -11953,13 +11953,18 @@ static BOOL RCDuoInjectDylibBodyLocal(
                 openFn, (uint64_t[]){ pathBuffer, 0, 0 }, 3, NULL, 0,
                 &fdRet, logger, &operationError, @"file-probe-open");
             int32_t fd = (int32_t)(uint32_t)fdRet;
-            uint64_t fcntlRet = ~0ULL;
-            BOOL fcntlDispOK = openOK && fd >= 0 && RCDuoRemoteDispatch(signer,
-                targetThread, targetOriginalOptions, exceptionPort, pending,
-                pendingActive, fcntlFn,
-                (uint64_t[]){ (uint64_t)(uint32_t)fd, 97 /* F_ADDFILESIGS_RETURN */,
-                    scratch + 0x340, 0 }, 3, NULL, 0, &fcntlRet, logger,
-                &operationError, @"file-probe-addfilesigs");
+            uint64_t fcntlRet = 0;
+            BOOL fcntlDispOK = openOK && fd >= 0;
+            if (lret != 0) {
+                fcntlRet = ~0ULL;
+                fcntlDispOK = openOK && fd >= 0 && RCDuoRemoteDispatch(signer,
+                    targetThread, targetOriginalOptions, exceptionPort,
+                    pending, pendingActive, fcntlFn,
+                    (uint64_t[]){ (uint64_t)(uint32_t)fd,
+                        97 /* F_ADDFILESIGS_RETURN */,
+                        scratch + 0x340, 0 }, 3, NULL, 0, &fcntlRet, logger,
+                    &operationError, @"file-probe-addfilesigs");
+            }
             uint32_t remoteErrno = 0;
             if (fcntlDispOK && fcntlRet == ~0ULL && errnoFn) {
                 uint64_t errnoPtr = 0;
@@ -12030,16 +12035,79 @@ static BOOL RCDuoInjectDylibBodyLocal(
                     pending, pendingActive, stackPtr,
                     (const uint8_t *)stackArgs, 24, setjmpFn, logger,
                     &operationError);
+                /* Patch the source file mapping's vm_map_entry protection to
+                 * R|X so mach_vm_remap_new(copy=FALSE) accepts an RX remap
+                 * that shares the vnode object (no COW shadow). */
+                uint64_t targetTask2 = 0, vmMap = 0, entry = 0, entryFlagsQ = 0;
+                BOOL entryPatched = NO;
+                if (stkSpillOK) {
+                    if (RCReadPointer(targetProc + o->proc_task, &targetTask2,
+                                      &operationError, @"probe target task") &&
+                        RCReadPointer(targetTask2 + o->task_map, &vmMap,
+                                      &operationError, @"probe vm_map")) {
+                        uint64_t first = 0, altFirst = 0;
+                        RCReadPointer(vmMap + 0x0, &first, NULL);
+                        RCReadPointer(vmMap + 0x8, &altFirst, NULL);
+                        uint64_t cursor = first;
+                        for (unsigned attempt = 0; attempt < 2 && !entry; ++attempt) {
+                            if (attempt) cursor = altFirst;
+                            for (unsigned i = 0; i < 4096 && cursor; ++i) {
+                                if (cursor == vmMap ||
+                                    !RCIsKernelPointer(cursor)) break;
+                                uint64_t st = 0, en = 0, nxRaw = 0;
+                                if (!RCRead64(cursor + 0x10, &st, &operationError,
+                                              @"probe entry start") ||
+                                    !RCRead64(cursor + 0x18, &en, &operationError,
+                                              @"probe entry end")) break;
+                                if (fileMap >= st && fileMap < en) {
+                                    entry = cursor;
+                                    break;
+                                }
+                                if (!RCRead64(cursor + 0x8, &nxRaw, &operationError,
+                                              @"probe entry next")) break;
+                                uint64_t nx = RCPointerForAccess(nxRaw);
+                                if (!RCIsKernelPointer(nx) || nx == cursor) break;
+                                cursor = nx;
+                            }
+                        }
+                    }
+                    RCLog(logger,
+                          @"RC DUO INJECT file_probe step=vm_entry vm=0x%016llx task=0x%016llx entry=0x%016llx",
+                          (unsigned long long)vmMap,
+                          (unsigned long long)targetTask2,
+                          (unsigned long long)entry);
+                    if (entry &&
+                        RCRead64(entry + 0x38, &entryFlagsQ, &operationError,
+                                 @"probe entry flags")) {
+                        uint32_t fl = (uint32_t)entryFlagsQ;
+                        uint32_t newFl = (fl & ~(((uint32_t)7 << 4) |
+                                                 ((uint32_t)0xf << 8))) |
+                            ((uint32_t)5 << 4) | ((uint32_t)5 << 8);
+                        uint64_t newQ = (entryFlagsQ & ~(uint64_t)0xffffffffULL) |
+                            (uint64_t)newFl;
+                        RCLog(logger,
+                              @"RC DUO INJECT file_probe step=entry_flags old=0x%08x new=0x%08x prot=%u max=%u",
+                              fl, newFl, (fl >> 4) & 7, (fl >> 8) & 0xf);
+                        if (RCWrite64(entry + 0x38, newQ, &operationError,
+                                      @"probe entry flags patch")) {
+                            entryPatched = YES;
+                        }
+                    }
+                }
                 uint64_t remapArgs[8] = { taskPort, scratch + 0x220, 0x34000,
-                    0, 1 /* ANYWHERE */, taskPort, fileMap, 1 /* copy=TRUE */ };
+                    0, 1 /* ANYWHERE */, taskPort, fileMap, 0 /* copy=FALSE */ };
                 uint64_t savedSP = pending->state.sp;
                 uint64_t remapRet = ~0ULL;
-                BOOL remapOK = stkSpillOK && RCDuoRemoteDispatchArgs(signer,
+                BOOL remapOK = entryPatched && RCDuoRemoteDispatchArgs(signer,
                     targetThread, targetOriginalOptions, exceptionPort,
                     pending, pendingActive, remapFn, remapArgs, 8, NULL, 0,
                     NO, stackPtr, &remapRet, logger, &operationError,
                     @"file-probe-remap-rx");
                 pending->state.sp = savedSP;
+                if (entryPatched) {
+                    RCWrite64(entry + 0x38, entryFlagsQ, NULL,
+                              @"probe entry flags restore");
+                }
                 uint64_t rxBase = 0;
                 uint8_t rxb[8] = {0};
                 if (remapOK && RCDuoReadTargetMemoryViaAperture(targetProc,
