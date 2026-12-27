@@ -342,6 +342,7 @@ typedef struct {
     BOOL cooperativeCreated;
     BOOL optionsMarked;
     BOOL resumed;
+    BOOL parked;
     uint32_t localSharedCacheSlide;
     uint32_t targetSharedCacheSlide;
 } RCDuoPACSigner;
@@ -8877,12 +8878,13 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
                           memory_order_relaxed);
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     for (;;) {
-        /* Sleep between polls: this thread lives for the rest of the
-         * process, and a yield spin here burns a full CPU core in the
-         * background until iOS kills the app for CPU usage. */
+        /* Pure asm spin, no function calls: after the target PAC key
+         * transplant any return through libc fails PAC authentication.
+         * The thread is parked with thread_suspend between signing
+         * requests so the spin consumes no CPU. */
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) != 2)
-            usleep(500);
+            __asm__ volatile("yield");
         uint64_t first = atomic_load_explicit(&context->first,
                                                memory_order_relaxed);
         uint64_t firstModifier = atomic_load_explicit(
@@ -8917,7 +8919,7 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
         atomic_store_explicit(&context->phase, 3, memory_order_release);
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) == 3)
-            usleep(500);
+            __asm__ volatile("yield");
     }
 }
 
@@ -8997,6 +8999,18 @@ static BOOL RCPrepareCooperativePACSigner(uint64_t selfTask,
             switchKR]);
         return NO;
     }
+    /* Park the pure-spin signer thread between signing requests: while it
+     * runs it burns a full CPU core and the iOS background CPU limit kills
+     * the app. It cannot use usleep here because after the PAC key
+     * transplant any return through libc fails PAC authentication;
+     * thread_suspend parks it in the kernel without touching its stack. */
+    switchKR = thread_suspend(signer->thread);
+    if (switchKR != KERN_SUCCESS) {
+        if (error) *error = RCError(159, [NSString stringWithFormat:
+            @"cooperative signer park suspend failed: 0x%x", switchKR]);
+        return NO;
+    }
+    signer->parked = YES;
     signer->expectDifferent = originalRopKey != ropKey;
     return YES;
 }
@@ -9037,6 +9051,15 @@ static BOOL RCExecuteCooperativePACSignerWithJOPHashes(
         if (error) *error = RCError(106,
             @"incomplete cooperative JOP hash request");
         return NO;
+    }
+    if (signer->parked) {
+        kern_return_t wakeKR = thread_resume(signer->thread);
+        if (wakeKR != KERN_SUCCESS) {
+            if (error) *error = RCError(159, [NSString stringWithFormat:
+                @"cooperative signer resume failed: 0x%x", wakeKR]);
+            return NO;
+        }
+        signer->parked = NO;
     }
     atomic_store_explicit(&context->first, first & kDuoUserVAMask,
                           memory_order_relaxed);
@@ -9092,6 +9115,11 @@ static BOOL RCExecuteCooperativePACSignerWithJOPHashes(
         return NO;
     }
     atomic_store_explicit(&context->phase, 1, memory_order_release);
+    /* Park the pure-spin signer thread again until the next request. */
+    if (signer->cooperative &&
+        thread_suspend(signer->thread) == KERN_SUCCESS) {
+        signer->parked = YES;
+    }
     return YES;
 }
 
