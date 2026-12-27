@@ -12936,8 +12936,14 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     BOOL pendingActive = YES;
     BOOL operationPassed = YES;
     RCDuoThreadState phaseOriginalState = firstException.state;
+    /* Running the body on the original parked thread avoids a second TRO
+     * dance, whose queued-helper wake intermittently stranded the helper and
+     * tore down the worker socket.  The selected thread is a non-UI timer
+     * waiter (index >= 3), safe to keep parked for the injection body. */
+    BOOL useSyntheticWorker =
+        [NSProcessInfo.processInfo.arguments containsObject:@"--rc-use-synth"];
     if (remoteBody && validReturnTrap && observedPID == targetPID &&
-        !operationError) {
+        !operationError && useSyntheticWorker) {
         void *synthMallocSym = dlsym(RTLD_DEFAULT, "malloc");
         void *synthCreateSym = dlsym(RTLD_DEFAULT,
             "pthread_create_suspended_np");
