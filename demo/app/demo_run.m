@@ -9,6 +9,8 @@
 
 #import <unistd.h>
 
+static _Atomic BOOL gDemoKASLRMissObserved = NO;
+
 static void DemoLog(NSString *line)
 {
     NSLog(@"[Demo] %@", line);
@@ -189,8 +191,12 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         }
 
         report(DemoPhaseKASLR);
+        atomic_store(&gDemoKASLRMissObserved, NO);
         int status = krw_init(^(NSString *line) {
             DemoLog(line);
+            if ([line containsString:@"KASLR CACHE MISS"]) {
+                atomic_store(&gDemoKASLRMissObserved, YES);
+            }
             if ([line containsString:@"KASLR RESOLVED"] ||
                 [line containsString:@"KASLR CACHE HIT"]) {
                 report(DemoPhaseExploit);
@@ -209,6 +215,12 @@ void RemoteCallRun(void (^phase)(DemoPhase))
 
         BOOL x1RemoteCall = target == RCDemoTargetDuo24A94425 ||
             target == RCDemoTargetX1Phone24A446;
+        if (x1RemoteCall &&
+            atomic_load(&gDemoKASLRMissObserved)) {
+            DemoLog(@"KASLR slide cached; open TikTok and tap do it again");
+            report(DemoPhaseFailed);
+            return;
+        }
         BOOL passed = x1RemoteCall ? RunDuo(report) :
             RunLegacy(info, report);
         report(passed ? DemoPhaseDone : DemoPhaseFailed);

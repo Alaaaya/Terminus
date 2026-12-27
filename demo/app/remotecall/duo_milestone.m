@@ -11377,6 +11377,53 @@ BOOL krw_duo_remote_call(void (^progress)(NSInteger),
                               logger, error);
 }
 
+static BOOL RCRemoteSyscallInProcess(const char *processName, int number,
+                                     uint64_t argument, int *resultOut,
+                                     krw_log_block_t logger,
+                                     NSError **error) {
+    __block int outcome = -1;
+    __block BOOL callDone = NO;
+    RCDuoRemoteBody body = ^BOOL(
+        RCDuoPACSigner *signer, uint64_t targetThread,
+        uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+        RCDuoExceptionMessage *pending, BOOL *pendingActive,
+        uint64_t targetProc, pid_t targetPID, krw_log_block_t bodyLogger,
+        NSError **bodyError) {
+        uint64_t syscallFn = 0;
+        if (!RCDuoResolveRemoteSymbol("syscall", &syscallFn, bodyError))
+            return NO;
+        uint64_t callResult = 0;
+        if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, syscallFn,
+                (uint64_t)(uint32_t)number, argument, 0, 0, &callResult,
+                bodyLogger, bodyError, @"helper-syscall")) return NO;
+        outcome = (int32_t)(uint32_t)callResult;
+        callDone = YES;
+        RCLog(bodyLogger,
+              @"RC DUO REMOTE_SYSCALL process=%s number=%d arg=0x%llx result=%d",
+              processName, number, (unsigned long long)argument, outcome);
+        return YES;
+    };
+    BOOL ran = RCRunDuoRemoteCall(NO, processName, -1, body, nil, NULL,
+                                  logger, error);
+    if (resultOut) *resultOut = outcome;
+    return ran && callDone;
+}
+
+static int RCDuoLocalSyscall(int number, long argument) {
+    typedef int (*RCDuoSyscallFn)(int, ...);
+    static RCDuoSyscallFn fn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (RCDuoSyscallFn)(uintptr_t)dlsym(RTLD_DEFAULT, "syscall");
+    });
+    if (!fn) {
+        errno = ENOSYS;
+        return -1;
+    }
+    return fn(number, argument);
+}
+
 BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,
                           krw_log_block_t logger, NSError **error) {
     if (!payload || payload.length == 0) {
@@ -11384,6 +11431,60 @@ BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,
         return NO;
     }
     const char *name = (targetName && *targetName) ? targetName : "TikTok";
+    pid_t resolvedPID = -1;
+    if (krw_duo_remotecall_milestone_is_supported() && krw_is_ready() &&
+        gRCDuoWorkerIO && gRCDuoWorkerIO->fd >= 0) {
+        KRWInfo info = krw_info();
+        uint64_t resolvedProc = 0;
+        NSError *resolveError = nil;
+        gRCProcFindLogger = logger;
+        if (RCReadSessionBegin(&resolveError,
+                               @"inject target pre-resolve")) {
+            BOOL resolved = RCResolveProcByName(
+                name, info.kernelSlide, &resolvedProc, &resolvedPID,
+                &resolveError);
+            NSError *sessionError = nil;
+            BOOL ended = RCReadSessionEnd(&sessionError,
+                                          @"inject target pre-resolve");
+            if (!ended && !resolveError) resolveError = sessionError;
+            RCLog(logger,
+                  @"RC DUO RESUME pre_resolve name=%s ok=%d pid=%d proc=0x%016llx err=%@",
+                  name, resolved, resolvedPID,
+                  (unsigned long long)resolvedProc,
+                  resolveError.localizedDescription ?: @"none");
+        }
+        if (resolvedPID > 1) {
+            errno = 0;
+            int direct = RCDuoLocalSyscall(434, (long)resolvedPID);
+            int directErrno = errno;
+            RCLog(logger,
+                  @"RC DUO RESUME direct pid=%d result=%d errno=%d",
+                  resolvedPID, direct, directErrno);
+            if (direct != 0) {
+                int helperResult = -1;
+                NSError *helperError = nil;
+                BOOL helperRan = RCRemoteSyscallInProcess(
+                    "runningboardd", 434, (uint64_t)(uint32_t)resolvedPID,
+                    &helperResult, logger, &helperError);
+                RCLog(logger,
+                      @"RC DUO RESUME helper process=runningboardd pid=%d ran=%d result=%d err=%@",
+                      resolvedPID, helperRan, helperResult,
+                      helperError.localizedDescription ?: @"none");
+                if (!helperRan || helperResult != 0) {
+                    int springResult = -1;
+                    NSError *springError = nil;
+                    BOOL springRan = RCRemoteSyscallInProcess(
+                        "SpringBoard", 434,
+                        (uint64_t)(uint32_t)resolvedPID,
+                        &springResult, logger, &springError);
+                    RCLog(logger,
+                          @"RC DUO RESUME helper process=SpringBoard pid=%d ran=%d result=%d err=%@",
+                          resolvedPID, springRan, springResult,
+                          springError.localizedDescription ?: @"none");
+                }
+            }
+        }
+    }
     NSData *heldPayload = payload;
     RCDuoRemoteBody body = ^BOOL(
         RCDuoPACSigner *signer, uint64_t targetThread,
@@ -11396,5 +11497,6 @@ BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,
             pending, pendingActive, targetProc, targetPID,
             heldPayload.bytes, heldPayload.length, bodyLogger, bodyError);
     };
-    return RCRunDuoRemoteCall(NO, name, -1, body, nil, NULL, logger, error);
+    return RCRunDuoRemoteCall(NO, name, resolvedPID > 1 ? resolvedPID : -1,
+                              body, nil, NULL, logger, error);
 }
