@@ -9950,6 +9950,7 @@ static BOOL RCDuoInjectDylibBody(
     krw_log_block_t logger, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     NSError *operationError = nil;
+    NSError *sessionError = nil;
     RCDuoPayloadServer server = {0};
     BOOL serverStarted = NO;
     BOOL success = NO;
@@ -10203,7 +10204,6 @@ static BOOL RCDuoInjectDylibBody(
         readOK = RCRead64(ro + 0x20, &originalQword,
                           &operationError, @"inject csflags qword");
     }
-    NSError *sessionError = nil;
     sessionEnded = RCReadSessionEnd(&sessionError,
                                     @"inject csflags read");
     if (!sessionEnded && !operationError) operationError = sessionError;
