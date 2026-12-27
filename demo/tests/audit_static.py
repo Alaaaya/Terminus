@@ -47,12 +47,18 @@ def main() -> None:
         "no-ptrauth",
         "replaceable_same_boot=1",
         "krw_duo_remote_call",
+        "krw_duo_inject_dylib",
         "restore=outer-run-loop",
         "24A446 final nested run loop is disabled",
+        "name_hash_next_failed",
+        "inject-dlopen",
     ):
         assert invariant in duo
     for value in ("0xfffffe000b7c8840", "0xfffffe000b87f948"):
         assert value in offsets
+    assert "MirsaLiveEdit.dylib in Resources" in project
+    assert "krw_duo_inject_dylib(\"TikTok\"" in runner
+    assert (ROOT.parent / "resources" / "MirsaLiveEdit.dylib").is_file()
 
     print("PASS")
 

@@ -69,17 +69,41 @@ static BOOL RunDuo(void (^report)(DemoPhase))
     }, ^(NSString *line) {
         DemoLog(line);
     }, &error);
+    if (!passed) {
+        DemoLog([NSString stringWithFormat:@"Duo RemoteCall failed: %@",
+            error.localizedDescription ?: @"unknown error"]);
+    }
+
+    BOOL injectionPassed = YES;
+    if (attached && !krw_duo_worker_io_quarantined()) {
+        NSString *payloadPath = [NSBundle.mainBundle
+            pathForResource:@"MirsaLiveEdit" ofType:@"dylib"];
+        NSData *payload = payloadPath.length ?
+            [NSData dataWithContentsOfFile:payloadPath] : nil;
+        DemoLog([NSString stringWithFormat:
+            @"Injection payload path=%@ bytes=%lu",
+            payloadPath ?: @"missing",
+            (unsigned long)payload.length]);
+        if (!payload.length) {
+            injectionPassed = NO;
+            DemoLog(@"Dylib injection skipped: payload missing");
+        } else {
+            NSError *injectError = nil;
+            BOOL injected = krw_duo_inject_dylib("TikTok", payload,
+                ^(NSString *line) { DemoLog(line); }, &injectError);
+            DemoLog([NSString stringWithFormat:
+                @"Dylib injection target=TikTok pass=%d error=%@",
+                injected, injectError.localizedDescription ?: @"none"]);
+            injectionPassed = injected;
+        }
+    }
 
     if (attached) krw_duo_detach_worker_io();
     if (io.fd >= 0 && !krw_duo_worker_io_quarantined()) {
         RCDuoWorkerIOQuiesce(&io, NULL);
         RCDuoWorkerIOClose(&io);
     }
-    if (!passed) {
-        DemoLog([NSString stringWithFormat:@"Duo RemoteCall failed: %@",
-            error.localizedDescription ?: @"unknown error"]);
-    }
-    return passed;
+    return passed && injectionPassed;
 }
 
 static BOOL RunLegacy(KRWInfo info, void (^report)(DemoPhase))

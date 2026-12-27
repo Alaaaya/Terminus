@@ -169,4 +169,12 @@ FOUNDATION_EXPORT BOOL krw_duo_remote_call(
     krw_log_block_t _Nullable logger,
     NSError **error);
 
+/// Acquires the named target thread through the same Duo RemoteCall session,
+/// streams payload into the target's own writable container over loopback,
+/// temporarily clears target library-validation flags in proc_ro, calls dlopen
+/// on the staged file, and restores the flags before releasing the target.
+FOUNDATION_EXPORT BOOL krw_duo_inject_dylib(
+    const char * _Nullable targetName, NSData * _Nonnull payload,
+    krw_log_block_t _Nullable logger, NSError **error);
+
 NS_ASSUME_NONNULL_END
