@@ -7,32 +7,35 @@
 #import "rc_compat.h"
 #import "remotecall.h"
 
+#import <fcntl.h>
 #import <unistd.h>
 
 static _Atomic BOOL gDemoKASLRMissObserved = NO;
 
-static void DemoLog(NSString *line)
+void DemoLogLine(NSString *line)
 {
     NSLog(@"[Demo] %@", line);
-    static NSFileHandle *handle;
+    static int fd = -1;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSString *path = [NSHomeDirectory()
             stringByAppendingPathComponent:@"Documents/Demo.log"];
-        [NSFileManager.defaultManager createFileAtPath:path
-                                              contents:nil
-                                            attributes:nil];
-        handle = [NSFileHandle fileHandleForWritingAtPath:path];
-        [handle seekToEndOfFile];
+        fd = open(path.fileSystemRepresentation,
+                  O_WRONLY | O_CREAT | O_APPEND, 0644);
     });
-
+    if (fd < 0) return;
     NSData *data = [[line stringByAppendingString:@"\n"]
         dataUsingEncoding:NSUTF8StringEncoding];
-    @try {
-        [handle writeData:data];
-        fsync(handle.fileDescriptor);
-    } @catch (__unused NSException *exception) {
+    if (!data.length) return;
+    const uint8_t *bytes = data.bytes;
+    size_t remaining = data.length;
+    while (remaining > 0) {
+        ssize_t written = write(fd, bytes, remaining);
+        if (written <= 0) break;
+        bytes += written;
+        remaining -= (size_t)written;
     }
+    fsync(fd);
 }
 
 static void ReportRemoteCallStage(void (^report)(DemoPhase), NSInteger stage)
@@ -66,7 +69,7 @@ static BOOL RunDuo(void (^report)(DemoPhase))
             pathForResource:@"MirsaLiveEdit" ofType:@"dylib"];
         NSData *payload = payloadPath.length ?
             [NSData dataWithContentsOfFile:payloadPath] : nil;
-        DemoLog([NSString stringWithFormat:
+        DemoLogLine([NSString stringWithFormat:
             @"Injection payload path=%@ bytes=%lu",
             payloadPath ?: @"missing",
             (unsigned long)payload.length]);
@@ -74,12 +77,12 @@ static BOOL RunDuo(void (^report)(DemoPhase))
             injectionFailure = [NSError errorWithDomain:@"Demo"
                 code:1 userInfo:@{NSLocalizedDescriptionKey:
                     @"injection payload missing"}];
-            DemoLog(@"Dylib injection skipped: payload missing");
+            DemoLogLine(@"Dylib injection skipped: payload missing");
         } else {
             NSError *injectError = nil;
             BOOL injected = krw_duo_inject_dylib("TikTok", payload,
-                ^(NSString *line) { DemoLog(line); }, &injectError);
-            DemoLog([NSString stringWithFormat:
+                ^(NSString *line) { DemoLogLine(line); }, &injectError);
+            DemoLogLine([NSString stringWithFormat:
                 @"Dylib injection target=TikTok pass=%d error=%@",
                 injected, injectError.localizedDescription ?: @"none"]);
             injectionPassed = injected;
@@ -99,8 +102,8 @@ static BOOL RunDuo(void (^report)(DemoPhase))
         !krw_duo_worker_io_quarantined()) {
         NSError *diagError = nil;
         BOOL diagPassed = krw_duo_diag_list_processes(
-            ^(NSString *line) { DemoLog(line); }, &diagError);
-        DemoLog([NSString stringWithFormat:
+            ^(NSString *line) { DemoLogLine(line); }, &diagError);
+        DemoLogLine([NSString stringWithFormat:
             @"Diagnostic process list pass=%d error=%@",
             diagPassed,
             diagError.localizedDescription ?: @"none"]);
@@ -113,10 +116,10 @@ static BOOL RunDuo(void (^report)(DemoPhase))
         overlayPassed = krw_duo_remote_call(^(NSInteger stage) {
             ReportRemoteCallStage(report, stage);
         }, ^(NSString *line) {
-            DemoLog(line);
+            DemoLogLine(line);
         }, &overlayError);
         if (!overlayPassed) {
-            DemoLog([NSString stringWithFormat:
+            DemoLogLine([NSString stringWithFormat:
                 @"Duo RemoteCall failed: %@",
                 overlayError.localizedDescription ?: @"unknown error"]);
         }
@@ -129,12 +132,12 @@ static BOOL RunDuo(void (^report)(DemoPhase))
     }
     BOOL passed = attached && injectionPassed && overlayPassed;
     if (!passed) {
-        DemoLog([NSString stringWithFormat:
+        DemoLogLine([NSString stringWithFormat:
             @"Duo FINAL injection=%d error=%@",
             injectionPassed,
             injectionFailure.localizedDescription ?: @"none"]);
     } else {
-        DemoLog(@"Duo FINAL injection=1 target=TikTok");
+        DemoLogLine(@"Duo FINAL injection=1 target=TikTok");
     }
     return passed;
 }
@@ -145,7 +148,7 @@ static BOOL RunLegacy(KRWInfo info, void (^report)(DemoPhase))
 
     NSString *error = nil;
     if (!RCBulkSessionBegin(&error)) {
-        DemoLog([NSString stringWithFormat:
+        DemoLogLine([NSString stringWithFormat:
             @"bulk session begin failed; reboot before retrying: %@", error]);
         return NO;
     }
@@ -156,12 +159,12 @@ static BOOL RunLegacy(KRWInfo info, void (^report)(DemoPhase))
 
     NSString *endError = nil;
     if (!RCBulkSessionEnd(&endError)) {
-        DemoLog([NSString stringWithFormat:
+        DemoLogLine([NSString stringWithFormat:
             @"bulk session end failed; reboot before retrying: %@", endError]);
         return NO;
     }
     if (status != 0) {
-        DemoLog([NSString stringWithFormat:@"RemoteCall failed: %d", status]);
+        DemoLogLine([NSString stringWithFormat:@"RemoteCall failed: %d", status]);
         return NO;
     }
     return YES;
@@ -175,7 +178,7 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         NSString *build = nil;
         RCDemoTarget target = RCDemoCurrentTarget(&machine, &build);
         if (target == RCDemoTargetUnsupported) {
-            DemoLog([NSString stringWithFormat:@"unsupported target %@/%@",
+            DemoLogLine([NSString stringWithFormat:@"unsupported target %@/%@",
                 machine, build]);
             report(DemoPhaseFailed);
             return;
@@ -184,7 +187,7 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         if (target == RCDemoTargetLegacy24B156) {
             NSString *error = nil;
             if (!RCBulkSessionAdmit(&error)) {
-                DemoLog(error);
+                DemoLogLine(error);
                 report(DemoPhaseFailed);
                 return;
             }
@@ -193,7 +196,7 @@ void RemoteCallRun(void (^phase)(DemoPhase))
         report(DemoPhaseKASLR);
         atomic_store(&gDemoKASLRMissObserved, NO);
         int status = krw_init(^(NSString *line) {
-            DemoLog(line);
+            DemoLogLine(line);
             if ([line containsString:@"KASLR CACHE MISS"]) {
                 atomic_store(&gDemoKASLRMissObserved, YES);
             }
@@ -203,21 +206,21 @@ void RemoteCallRun(void (^phase)(DemoPhase))
             }
         });
         if (status != KRWStatusOK) {
-            DemoLog([NSString stringWithFormat:@"krw_init failed: %@",
+            DemoLogLine([NSString stringWithFormat:@"krw_init failed: %@",
                 krw_last_error()]);
             report(DemoPhaseFailed);
             return;
         }
 
         KRWInfo info = krw_info();
-        DemoLog([NSString stringWithFormat:@"krw ready slide=%#llx base=%#llx",
+        DemoLogLine([NSString stringWithFormat:@"krw ready slide=%#llx base=%#llx",
             info.kernelSlide, info.kernelBase]);
 
         BOOL x1RemoteCall = target == RCDemoTargetDuo24A94425 ||
             target == RCDemoTargetX1Phone24A446;
         if (x1RemoteCall &&
             atomic_load(&gDemoKASLRMissObserved)) {
-            DemoLog(@"KASLR slide cached; open TikTok and tap do it again");
+            DemoLogLine(@"KASLR slide cached; open TikTok and tap do it again");
             report(DemoPhaseFailed);
             return;
         }

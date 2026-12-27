@@ -17,24 +17,32 @@ struct ContentView: View {
 
     @State private var phase: Phase = .idle
     @State private var failureDetail = ""
-    @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private static var keepAlivePlayer: AVAudioPlayer?
     private static var keepAliveObservers: [NSObjectProtocol] = []
 
     private static func demoLog(_ text: String) {
-        guard let docs = FileManager.default.urls(for: .documentDirectory,
-                                                  in: .userDomainMask).first else { return }
-        let path = docs.appendingPathComponent("Demo.log")
-        if !FileManager.default.fileExists(atPath: path.path) {
-            FileManager.default.createFile(atPath: path.path, contents: nil)
+        DemoLogLine(text)
+    }
+
+    private static var injectionBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    private static func endInjectionBackgroundTask() {
+        if injectionBackgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(injectionBackgroundTask)
+            injectionBackgroundTask = .invalid
         }
-        guard let handle = try? FileHandle(forWritingTo: path) else { return }
-        handle.seekToEndOfFile()
-        if let data = (text + "\n").data(using: .utf8) {
-            handle.write(data)
-            try? handle.synchronize()
+    }
+
+    private static func beginInjectionBackgroundTask() {
+        endInjectionBackgroundTask()
+        injectionBackgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "TikTok injection") {
+            demoLog("BACKGROUND expired")
+            injectionBackgroundTask = .invalid
+            restartKeepAliveAudio(reason: "bg-expired")
+            beginInjectionBackgroundTask()
         }
-        try? handle.close()
+        demoLog("BACKGROUND task=\(injectionBackgroundTask.rawValue)")
     }
 
     private static func restartKeepAliveAudio(reason: String) {
@@ -104,13 +112,6 @@ struct ContentView: View {
         }
     }
 
-    private func endBackgroundTask() {
-        if backgroundTask != .invalid {
-            UIApplication.shared.endBackgroundTask(backgroundTask)
-            backgroundTask = .invalid
-        }
-    }
-
     private func startKeepAliveAudio() {
         Self.demoLog("KEEPALIVE start begin")
         if Self.keepAlivePlayer != nil {
@@ -149,13 +150,13 @@ struct ContentView: View {
             le32(UInt32(dataSize))
             for i in 0..<frames {
                 let phase = Double(i) * 2.0 * Double.pi * 440.0 / Double(sampleRate)
-                let sample = Int16(20.0 * sin(phase))
+                let sample = Int16(100.0 * sin(phase))
                 le16(UInt16(bitPattern: sample))
             }
             let player = try AVAudioPlayer(data: wav,
                                            fileTypeHint: AVFileType.wav.rawValue)
             player.numberOfLoops = -1
-            player.volume = 0.05
+            player.volume = 0.02
             player.prepareToPlay()
             let played = player.play()
             Self.keepAlivePlayer = player
@@ -206,11 +207,7 @@ struct ContentView: View {
         // Keep Demo alive while it runs in the background after the user
         // switches to TikTok; the injection work completes there.
         startKeepAliveAudio()
-        endBackgroundTask()
-        backgroundTask = UIApplication.shared.beginBackgroundTask(
-            withName: "TikTok injection") {
-            endBackgroundTask()
-        }
+        Self.beginInjectionBackgroundTask()
         // Long exploit phases: keep the display from sleeping mid-run.
         UIApplication.shared.isIdleTimerDisabled = true
         RemoteCallRun { newPhase in
@@ -221,10 +218,10 @@ struct ContentView: View {
                         failureDetail = Self.readFailureDetail()
                         UIApplication.shared.isIdleTimerDisabled = false
                         stopKeepAliveAudio()
-                        endBackgroundTask()
+                        Self.endInjectionBackgroundTask()
                     } else if mapped == .done {
                         stopKeepAliveAudio()
-                        endBackgroundTask()
+                        Self.endInjectionBackgroundTask()
                     }
                 }
             }
