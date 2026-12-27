@@ -12463,6 +12463,35 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                 synthOK = NO;
             }
         }
+        if (synthOK) {
+            /* The post-wake trigger leaves the worker waiting for the
+             * Restore command frame: an ordinary request sent before it is
+             * consumed as an invalid command frame and the worker drops the
+             * connection (ECONNRESET). Restore now, then re-arm the
+             * synthetic guard fields so the still-suspended synthetic
+             * thread still delivers the injected guard code when resumed. */
+            if (!RCDuoWorkerIOTRORestore(gRCDuoWorkerIO, &operationError)) {
+                synthOK = NO;
+            } else {
+                postWakeRestored = YES;
+                uint64_t ai = 0, ac = 0;
+                if (!RCWriteMonotonicMax64(synthMachInfoAddr, machInfo,
+                                           &operationError,
+                                           @"synth mach_exc info rearm") ||
+                    !RCWriteMonotonicMax64(synthCodeAddr, guardCode,
+                                           &operationError,
+                                           @"synth mach_exc code rearm") ||
+                    !RCRead64(synthMachInfoAddr, &ai, &operationError,
+                              @"synth mach_exc info rearm readback") ||
+                    !RCRead64(synthCodeAddr, &ac, &operationError,
+                              @"synth mach_exc code rearm readback") ||
+                    ai != machInfo || ac != guardCode) {
+                    if (!operationError) operationError = RCError(55,
+                        @"synthetic guard fields did not re-arm after restore");
+                    synthOK = NO;
+                }
+            }
+        }
         /* Synthetic thread now has its exception action installed and its
          * guard AST armed, while the original thread has been running the
          * target normally.  Re-arm the original thread's short guard to pull
@@ -12586,11 +12615,16 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             }
         }
         if (synthOK) {
-            if (!RCDuoWorkerIOTRORestore(gRCDuoWorkerIO,
-                                         &operationError)) {
-                synthOK = NO;
-            } else {
+            /* The post-wake restore already ran right after the synth TRO
+             * dance; now put the synthetic thread's guard fields (re-armed
+             * for the trap) back to their originals. */
+            if (RCWrite64(synthMachInfoAddr, synthOrigMachInfo, NULL,
+                          @"synth mach info restore") &&
+                RCWrite64(synthCodeAddr, synthOrigCode, NULL,
+                          @"synth guard code restore")) {
                 postWakeRestored = YES;
+            } else {
+                synthOK = NO;
             }
         }
         if (synthOK) {
