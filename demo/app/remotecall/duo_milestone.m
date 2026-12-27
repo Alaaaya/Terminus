@@ -11002,12 +11002,15 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     uint64_t selectedThread = 0, selectedPrev = 0;
     uint64_t runnableThread = 0, runnablePrev = 0;
     uint64_t timerThread = 0, timerPrev = 0;
+    uint64_t timerReportThread = 0, timerReportPrev = 0;
     uint64_t timerPlainThread = 0, timerPlainPrev = 0;
     uint32_t selectedCtid = 0, selectedState = 0;
     uint32_t runnableCtid = 0, runnableState = 0;
     uint32_t timerCtid = 0, timerState = 0;
+    uint32_t timerReportCtid = 0, timerReportState = 0;
     uint32_t timerPlainCtid = 0, timerPlainState = 0;
-    unsigned runnableIndex = 0, timerIndex = 0, timerPlainIndex = 0;
+    unsigned runnableIndex = 0, timerIndex = 0;
+    unsigned timerReportIndex = 0, timerPlainIndex = 0;
     int selectedScore = -1;
     unsigned scannedThreads = 0;
     for (unsigned scanIndex = 0; scanIndex < 128 &&
@@ -11085,7 +11088,16 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             timerCtid = scanCtid;
             timerState = scanState;
             timerIndex = scanIndex;
-            if ((scanState & 0x40) == 0) {
+            if ((scanState & 0x40) != 0) {
+                /* TH_WAIT_REPORT waiters are mach_msg/run-loop style waits
+                 * whose armed timer wakes them periodically, so they take a
+                 * pending AST_GUARD promptly. */
+                timerReportThread = scanThread;
+                timerReportPrev = rawPrev;
+                timerReportCtid = scanCtid;
+                timerReportState = scanState;
+                timerReportIndex = scanIndex;
+            } else {
                 timerPlainThread = scanThread;
                 timerPlainPrev = rawPrev;
                 timerPlainCtid = scanCtid;
@@ -11107,6 +11119,17 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
               @"RC DUO THREADS latest_runnable index=%u thread=0x%016llx ctid=0x%x state=0x%x",
               runnableIndex, (unsigned long long)runnableThread,
               runnableCtid, runnableState);
+    } else if (timerReportThread) {
+        selectedThread = timerReportThread;
+        selectedPrev = timerReportPrev;
+        selectedCtid = timerReportCtid;
+        selectedState = timerReportState;
+        selectedScore = 2;
+        targetPick = "latest-timer-report";
+        RCLog(logger,
+              @"RC DUO THREADS latest_timer index=%u report=1 thread=0x%016llx ctid=0x%x state=0x%x",
+              timerReportIndex, (unsigned long long)selectedThread,
+              selectedCtid, selectedState);
     } else if (timerPlainThread || timerThread) {
         BOOL plain = timerPlainThread != 0;
         selectedThread = plain ? timerPlainThread : timerThread;
@@ -11116,8 +11139,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         selectedScore = 2;
         targetPick = plain ? "latest-timer-plain" : "latest-timer-armed";
         RCLog(logger,
-              @"RC DUO THREADS latest_timer index=%u plain=%d thread=0x%016llx ctid=0x%x state=0x%x",
-              plain ? timerPlainIndex : timerIndex, plain ? 1 : 0,
+              @"RC DUO THREADS latest_timer index=%u report=0 thread=0x%016llx ctid=0x%x state=0x%x",
+              plain ? timerPlainIndex : timerIndex,
               (unsigned long long)selectedThread, selectedCtid,
               selectedState);
     }
