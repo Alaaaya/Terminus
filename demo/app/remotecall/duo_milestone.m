@@ -10275,7 +10275,7 @@ static BOOL RCDuoInjectDylibBody(
     uint64_t envResult = 0, callResult = 0, handle = 0;
     uint64_t envLength = 0, targetErrnoPointer = 0;
     uint32_t targetErrno = 0;
-    char shownPath[65] = {0};
+    char shownPath[160] = {0};
     uint64_t basePointer = 0, suffixAddress = 0;
     const char *envSource = "TMPDIR";
     size_t received = 0, written = 0;
@@ -10427,8 +10427,8 @@ static BOOL RCDuoInjectDylibBody(
         if (RCDuoReadTargetMemoryViaAperture(targetProc, pathBuffer,
                 shownPath, sizeof(shownPath) - 1, logger, NULL)) {
             RCLog(logger,
-                  @"RC DUO INJECT open_path target_pid=%d path=%s",
-                  targetPID, shownPath);
+                  @"RC DUO INJECT open_path target_pid=%d len=%zu path=%s",
+                  targetPID, strlen(shownPath), shownPath);
         }
         RCLog(logger,
               @"RC DUO INJECT open_retry source=%s first_fd=%d target_pid=%d",
@@ -11000,7 +11000,10 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
      * mach_msg sleeper. */
     uint64_t scanThread = firstThread;
     uint64_t selectedThread = 0, selectedPrev = 0;
+    uint64_t parkedThread = 0, parkedPrev = 0;
     uint32_t selectedCtid = 0, selectedState = 0;
+    uint32_t parkedCtid = 0, parkedState = 0;
+    unsigned parkedIndex = 0;
     int selectedScore = -1;
     unsigned scannedThreads = 0;
     for (unsigned scanIndex = 0; scanIndex < 128 &&
@@ -11055,8 +11058,37 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             targetPick = scanScore == 3 ? "runnable" :
                 (scanScore == 2 ? "timer-armed" : "head-active");
         }
+        /* The first task thread is the main thread and early indices are
+         * long-lived framework threads; stalling either for the whole
+         * multi-second RemoteCall chain can trip a foreground watchdog and
+         * get the target killed.  Keep the last (newest) idle non-main
+         * worker that is parked on an untimed wait instead. */
+        BOOL scanParkedWorker = scanIndex > 0 && scanActive && scanStarted &&
+            !scanTerminated && scanSuspend == 0 &&
+            (scanState & 0x2) == 0 &&
+            (scanState & 0x1) != 0 && (scanState & 0x40) == 0 &&
+            (scanTimer & 0x1) == 0;
+        if (scanParkedWorker) {
+            parkedThread = scanThread;
+            parkedPrev = rawPrev;
+            parkedCtid = scanCtid;
+            parkedState = scanState;
+            parkedIndex = scanIndex;
+        }
         if (!nextThread || nextThread == scanThread) break;
         scanThread = nextThread;
+    }
+    if (parkedThread) {
+        selectedThread = parkedThread;
+        selectedPrev = parkedPrev;
+        selectedCtid = parkedCtid;
+        selectedState = parkedState;
+        selectedScore = 1;
+        targetPick = "latest-parked-worker";
+        RCLog(logger,
+              @"RC DUO THREADS parked_worker index=%u thread=0x%016llx ctid=0x%x state=0x%x",
+              parkedIndex, (unsigned long long)parkedThread,
+              parkedCtid, parkedState);
     }
     if (!selectedThread) {
         selectedThread = firstThread;
