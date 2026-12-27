@@ -12041,8 +12041,15 @@ static BOOL RCDuoInjectDylibBodyLocal(
                 uint64_t targetTask2 = 0, vmMap = 0, entry = 0, entryFlagsQ = 0;
                 BOOL entryPatched = NO;
                 if (stkSpillOK) {
-                    if (RCReadPointer(targetProc + o->proc_task, &targetTask2,
-                                      &operationError, @"probe target task") &&
+                    uint64_t probeRawRo = 0, probeRawTask = 0;
+                    if (RCRead64(targetProc + o->proc_ro, &probeRawRo,
+                                 &operationError, @"probe target proc_ro") &&
+                        RCRead64(RCPointerForAccess(probeRawRo) + 0x8,
+                                 &probeRawTask, &operationError,
+                                 @"probe target pr_task")) {
+                        targetTask2 = RCPointerForAccess(probeRawTask);
+                    }
+                    if (RCIsKernelPointer(targetTask2) &&
                         RCReadPointer(targetTask2 + o->task_map, &vmMap,
                                       &operationError, @"probe vm_map")) {
                         uint64_t first = 0, altFirst = 0;
