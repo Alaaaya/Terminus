@@ -11927,6 +11927,22 @@ static BOOL RCDuoInjectDylibBodyLocal(
             mmapFn) {
             /* fsignatures: file_start(0), blob_start(sigOff), blob_size, 0 */
             uint64_t siginfo[4] = { 0, (uint64_t)sigOff, (uint64_t)sigSize, 0 };
+            /* First try F_ADDFILESIGS_RETURN locally in Demo (same file vnode);
+             * if it succeeds the vnode gets its cs_blob globally and TikTok's
+             * later Mach VM remap can associate it with TXM even if TikTok's own
+             * fcntl is blocked. */
+            struct { int64_t file_start; uint64_t blob_start; uint64_t blob_size; uint64_t fs_size; } lfs = { 0, (uint64_t)sigOff, (uint64_t)sigSize, 0 };
+            int lfd = open(pathBuf, O_RDONLY);
+            int lret = -1, lerr = 0;
+            if (lfd >= 0) {
+                errno = 0;
+                lret = fcntl(lfd, 97 /* F_ADDFILESIGS_RETURN */, &lfs);
+                lerr = errno;
+            }
+            RCLog(logger,
+                  @"RC DUO INJECT file_probe step=local_fcntl fd=%d ret=%d errno=%d end_off=0x%llx",
+                  lfd, lret, lerr, (unsigned long long)lfs.file_start);
+            if (lfd >= 0) close(lfd);
             BOOL spillOK = RCDuoRemoteSpill(signer, targetThread,
                 targetOriginalOptions, exceptionPort, pending, pendingActive,
                 scratch + 0x340, (const uint8_t *)siginfo, 32, setjmpFn,
@@ -11938,19 +11954,41 @@ static BOOL RCDuoInjectDylibBodyLocal(
                 &fdRet, logger, &operationError, @"file-probe-open");
             int32_t fd = (int32_t)(uint32_t)fdRet;
             uint64_t fcntlRet = ~0ULL;
-            BOOL fcntlOK = openOK && fd >= 0 && RCDuoRemoteDispatch(signer,
+            BOOL fcntlDispOK = openOK && fd >= 0 && RCDuoRemoteDispatch(signer,
                 targetThread, targetOriginalOptions, exceptionPort, pending,
                 pendingActive, fcntlFn,
                 (uint64_t[]){ (uint64_t)(uint32_t)fd, 97 /* F_ADDFILESIGS_RETURN */,
                     scratch + 0x340, 0 }, 3, NULL, 0, &fcntlRet, logger,
                 &operationError, @"file-probe-addfilesigs");
+            uint32_t remoteErrno = 0;
+            if (fcntlDispOK && fcntlRet == ~0ULL && errnoFn) {
+                uint64_t errnoPtr = 0;
+                if (RCDuoCallRemote(signer, targetThread,
+                        targetOriginalOptions, exceptionPort, pending,
+                        pendingActive, errnoFn, 0, 0, 0, 0, &errnoPtr,
+                        logger, &operationError, @"file-probe-errno") &&
+                    errnoPtr) {
+                    uint8_t eb[4] = {0};
+                    if (RCDuoReadTargetMemoryViaAperture(targetProc,
+                            errnoPtr & kDuoUserVAMask, eb, 4, logger, NULL))
+                        memcpy(&remoteErrno, eb, 4);
+                }
+            }
+            BOOL fcntlOK = fcntlDispOK && fcntlRet == 0;
             RCLog(logger,
-                  @"RC DUO INJECT file_probe step=open_fcntl open_ok=%d fd=%d fcntl_ok=%d ret=0x%llx",
-                  openOK, fd, fcntlOK, (unsigned long long)fcntlRet);
+                  @"RC DUO INJECT file_probe step=open_fcntl open_ok=%d fd=%d fcntl_ok=%d ret=0x%llx errno=%u local_attached=%d",
+                  openOK, fd, fcntlOK, (unsigned long long)fcntlRet,
+                  remoteErrno, (lret == 0) ? 1 : 0);
+            /* Proceed even if TikTok's fcntl failed, provided the local Demo
+             * fcntl attached the cs_blob (or TikTok's own succeeded). */
+            if (lret != 0 && !fcntlOK) {
+                RCLog(logger, @"RC DUO INJECT file_probe step=no_cs_blob");
+            }
             uint64_t fileMap = 0;
             uint64_t mapArgs[6] = { 0, 0x34000, 3 /* R|W */,
                 2 /* MAP_PRIVATE */, (uint64_t)(uint32_t)fd, 0 };
-            BOOL mapOK = fcntlOK && RCDuoRemoteDispatch(signer, targetThread,
+            BOOL haveBlob = (lret == 0) || fcntlOK;
+            BOOL mapOK = haveBlob && RCDuoRemoteDispatch(signer, targetThread,
                 targetOriginalOptions, exceptionPort, pending, pendingActive,
                 mmapFn, mapArgs, 6, NULL, 0, &fileMap, logger,
                 &operationError, @"file-probe-mmap-rw");
