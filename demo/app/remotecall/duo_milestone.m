@@ -11941,7 +11941,9 @@ static BOOL RCDuoInjectDylibBodyLocal(
                     &operationError);
             RCLog(logger, @"RC DUO INJECT shellcode_probe spill_ok=%d", spillOK);
             uint64_t mmeRet = ~0ULL;
-            uint64_t mmeArgs[6] = { taskPort, scratch + 0x200, 0,
+            /* Third argument is the source virtual address in target_task,
+             * not a memory-object offset (offset=0 returned KERN_INVALID_ADDRESS). */
+            uint64_t mmeArgs[6] = { taskPort, scratch + 0x200, rwPage,
                 7 /* R|W|X */, scratch + 0x210, 0 };
             BOOL mmeOK = spillOK && RCDuoRemoteDispatch(signer, targetThread,
                 targetOriginalOptions, exceptionPort, pending, pendingActive,
