@@ -207,7 +207,12 @@ static void KRWAppendLoadJournal(NSString *line) {
     if (gKRWLoadJournalBatched) {
         [gKRWLoadJournalBatch appendData:data];
     } else {
-        KRWWriteLoadJournalDataLocked(data, !gKRWLoadJournalBuffered);
+        /* Diagnostics only: skip the per-line fsync/F_FULLFSYNC/dir-sync.
+         * At ~4 lines per ANE load those full syncs cost tens of CPU
+         * seconds per run (and the app is killed by the background CPU
+         * limit before the injection finishes). Page cache still keeps the
+         * journal readable after a process kill; only power loss loses it. */
+        KRWWriteLoadJournalDataLocked(data, NO);
     }
     [lock unlock];
 }

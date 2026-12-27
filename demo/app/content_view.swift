@@ -78,7 +78,11 @@ struct ContentView: View {
             timer.setEventHandler {
                 let elapsed = runStartedAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
                 let playing = keepAlivePlayer?.isPlaying ?? false
-                demoLog("HEARTBEAT t=\(elapsed) playing=\(playing)")
+                var usage = rusage()
+                getrusage(RUSAGE_SELF, &usage)
+                let cpu = Double(usage.ru_utime.tv_sec) + Double(usage.ru_utime.tv_usec) / 1e6
+                    + Double(usage.ru_stime.tv_sec) + Double(usage.ru_stime.tv_usec) / 1e6
+                demoLog(String(format: "HEARTBEAT t=%d playing=%d cpu=%.1fs", elapsed, playing ? 1 : 0, cpu))
             }
             heartbeatTimer = timer
             timer.resume()
