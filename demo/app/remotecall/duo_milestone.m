@@ -12052,15 +12052,29 @@ static BOOL RCDuoInjectDylibBodyLocal(
                     if (RCIsKernelPointer(targetTask2) &&
                         RCReadPointer(targetTask2 + o->task_map, &vmMap,
                                       &operationError, @"probe vm_map")) {
-                        uint64_t first = 0, altFirst = 0;
-                        RCReadPointer(vmMap + 0x0, &first, NULL,
-                                      @"probe vm first");
-                        RCReadPointer(vmMap + 0x8, &altFirst, NULL,
-                                      @"probe vm alt first");
-                        uint64_t cursor = first;
-                        for (unsigned attempt = 0; attempt < 2 && !entry; ++attempt) {
-                            if (attempt) cursor = altFirst;
-                            for (unsigned i = 0; i < 4096 && cursor; ++i) {
+                        uint64_t dump00 = 0, dump08 = 0, dump10 = 0, dump18 = 0;
+                        RCRead64(vmMap + 0x00, &dump00, NULL, @"vm dump0");
+                        RCRead64(vmMap + 0x08, &dump08, NULL, @"vm dump8");
+                        RCRead64(vmMap + 0x10, &dump10, NULL, @"vm dump10");
+                        RCRead64(vmMap + 0x18, &dump18, NULL, @"vm dump18");
+                        RCLog(logger,
+                              @"RC DUO INJECT file_probe step=vm_head vm=0x%016llx q00=0x%016llx q08=0x%016llx q10=0x%016llx q18=0x%016llx",
+                              (unsigned long long)vmMap,
+                              (unsigned long long)dump00,
+                              (unsigned long long)dump08,
+                              (unsigned long long)dump10,
+                              (unsigned long long)dump18);
+                        /* Scan the first 0x80 bytes of vm_map for a pointer to
+                         * the vm_map_entry circular list; verify the candidate
+                         * is mapped before dereferencing. */
+                        for (unsigned ho = 0; ho <= 0x80 && !entry; ho += 8) {
+                            uint64_t rawFirst = 0;
+                            if (!RCRead64(vmMap + ho, &rawFirst, NULL,
+                                          @"probe vm head qword")) continue;
+                            uint64_t cursor = RCPointerForAccess(rawFirst);
+                            if (!RCIsKernelPointer(cursor) || cursor == vmMap ||
+                                !RCDuoKernelVAReadable(cursor)) continue;
+                            for (unsigned i = 0; i < 2048 && cursor; ++i) {
                                 if (cursor == vmMap ||
                                     !RCIsKernelPointer(cursor)) break;
                                 uint64_t st = 0, en = 0, nxRaw = 0;
@@ -12068,8 +12082,14 @@ static BOOL RCDuoInjectDylibBodyLocal(
                                               @"probe entry start") ||
                                     !RCRead64(cursor + 0x18, &en, &operationError,
                                               @"probe entry end")) break;
+                                if (st >= en) break;
                                 if (fileMap >= st && fileMap < en) {
                                     entry = cursor;
+                                    RCLog(logger,
+                                          @"RC DUO INJECT file_probe step=vm_entry_hit head_off=0x%x entry=0x%016llx start=0x%016llx end=0x%016llx",
+                                          ho, (unsigned long long)entry,
+                                          (unsigned long long)st,
+                                          (unsigned long long)en);
                                     break;
                                 }
                                 if (!RCRead64(cursor + 0x8, &nxRaw, &operationError,
