@@ -10862,6 +10862,136 @@ typedef BOOL (^RCDuoRemoteBody)(
     uint64_t targetProc, pid_t targetPID, krw_log_block_t logger,
     NSError **error);
 
+
+static BOOL RCDuoResolveSyntheticThread(
+    uint64_t targetTask, mach_port_t port,
+    uint64_t *threadOut, uint64_t *troOut, uint32_t *ctidOut,
+    uint64_t *optionsOut, uint64_t *flagsOut,
+    uint64_t *astWordAddrOut, uint64_t *astWordOut,
+    uint64_t *machInfoAddrOut, uint64_t *machInfoOut,
+    uint64_t *codeAddrOut, uint64_t *codeOut,
+    krw_log_block_t logger, NSError **error) {
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    BOOL ok = NO, sessionOpen = NO;
+    if (!RCReadSessionBegin(error, @"synth thread resolve")) goto out;
+    sessionOpen = YES;
+    uint64_t thread = 0, tro = 0, astAddr = 0, miAddr = 0, cdAddr = 0;
+    uint32_t ctid = 0;
+    if (!RCResolvePortKobject(targetTask, port, &thread, error) ||
+        !RCReadPointer(thread + o->thread_t_tro, &tro, error,
+                       @"synth thread_ro") ||
+        !RCRead32(thread + o->thread_ctid, &ctid, error,
+                  @"synth thread ctid") ||
+        !RCRead64(thread + o->thread_options, optionsOut, error,
+                  @"synth thread options") ||
+        !RCRead64(thread + o->thread_machine_flags, flagsOut, error,
+                  @"synth thread machine flags")) {
+        goto out;
+    }
+    astAddr = thread + (o->thread_ast & ~7U);
+    miAddr = thread + o->thread_mach_exc_os_reason;
+    cdAddr = thread + o->thread_mach_exc_code;
+    if (!RCRead64(astAddr, astWordOut, error, @"synth thread ast") ||
+        !RCRead64(miAddr, machInfoOut, error, @"synth mach info") ||
+        !RCRead64(cdAddr, codeOut, error, @"synth except code")) {
+        goto out;
+    }
+    *threadOut = thread;
+    *troOut = tro;
+    *ctidOut = ctid;
+    *astWordAddrOut = astAddr;
+    *machInfoAddrOut = miAddr;
+    *codeAddrOut = cdAddr;
+    RCLog(logger,
+          @"RC DUO SYNTH resolved thread=0x%016llx tro=0x%016llx ctid=0x%x opts=0x%016llx flags=0x%016llx",
+          (unsigned long long)thread, (unsigned long long)tro, ctid,
+          (unsigned long long)*optionsOut,
+          (unsigned long long)*flagsOut);
+    ok = YES;
+out:
+    if (sessionOpen) {
+        NSError *endError = nil;
+        if (!RCReadSessionEnd(&endError, @"synth thread resolve")) {
+            if (ok && error) *error = endError;
+            ok = NO;
+        }
+    }
+    return ok;
+}
+
+static BOOL RCDuoResumeSyntheticAndCollect(
+    uint64_t origThread, uint64_t origOptions,
+    mach_port_t exceptionPort, RCDuoExceptionMessage *origPending,
+    uint64_t resumeTarget, uint32_t synthPort, uint64_t guardCode,
+    RCDuoExceptionMessage *synthOut, RCDuoExceptionMessage *origOut,
+    krw_log_block_t logger, NSError **error) {
+    RCDuoThreadState st = origPending->state;
+    BOOL noPtrauth = (st.flags & RCArmThreadState64NoPtrauth) != 0;
+    if (!noPtrauth) {
+        if (error) *error = RCError(172,
+            @"original thread lost no-ptrauth state before synthetic resume");
+        return NO;
+    }
+    st.flags &= ~(RCArmThreadState64IBSignedLR |
+                  RCArmThreadState64KernelSignedPC |
+                  RCArmThreadState64KernelSignedLR);
+    memset(st.x, 0, 8 * sizeof(st.x[0]));
+    st.pc = resumeTarget;
+    st.lr = UINT64_C(0x401);
+    st.x[0] = synthPort;
+    if (!RCPrepareCrossProcessExceptionReply(
+            origThread, origOptions, @"synth-resume", logger, error)) {
+        return NO;
+    }
+    RCLog(logger,
+          @"RC DUO SYNTH dispatch thread_resume port=0x%x pc=0x%016llx",
+          synthPort, (unsigned long long)resumeTarget);
+    if (!RCReplyException(origPending, &st, error,
+                          @"synthetic resume dispatch")) {
+        return NO;
+    }
+    BOOL gotSynth = NO, gotOrig = NO;
+    for (unsigned slice = 0; slice < 100 && !(gotSynth && gotOrig); ++slice) {
+        RCDuoExceptionMessage msg = {0};
+        if (!RCWaitException(exceptionPort, &msg, 200, NULL, @"")) continue;
+        if (msg.exception == EXC_GUARD && !gotSynth &&
+            RCExceptionIsInjectedGuard(&msg, guardCode)) {
+            *synthOut = msg;
+            gotSynth = YES;
+            RCLog(logger,
+                  @"RC DUO SYNTH guard trap pc=0x%016llx sp=0x%016llx flags=0x%x",
+                  (unsigned long long)msg.state.pc,
+                  (unsigned long long)msg.state.sp, msg.state.flags);
+        } else if (msg.exception == EXC_BAD_ACCESS &&
+                   msg.codeCount >= 2 &&
+                   msg.code[1] == UINT64_C(0x401) && !gotOrig) {
+            *origOut = msg;
+            gotOrig = YES;
+            RCLog(logger,
+                  @"RC DUO SYNTH original return fault pc=0x%016llx",
+                  (unsigned long long)msg.state.pc);
+        } else {
+            RCLog(logger,
+                  @"RC DUO SYNTH unexpected message exception=%u code0=0x%016llx code1=0x%016llx pc=0x%016llx",
+                  msg.exception,
+                  msg.codeCount ? (unsigned long long)msg.code[0] : 0,
+                  msg.codeCount >= 2 ? (unsigned long long)msg.code[1] : 0,
+                  (unsigned long long)msg.state.pc);
+            if (error && !*error) *error = RCError(173,
+                @"unexpected exception during synthetic resume");
+            return NO;
+        }
+    }
+    if (!gotSynth || !gotOrig) {
+        if (error && !*error) *error = RCError(173,
+            [NSString stringWithFormat:
+             @"synthetic resume incomplete got_synth=%d got_orig=%d",
+             gotSynth, gotOrig]);
+        return NO;
+    }
+    return YES;
+}
+
 static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                                const char *targetName,
                                pid_t targetPIDOverride,
@@ -10933,6 +11063,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     BOOL targetParked = NO;
     BOOL postTargetQuiesced = NO;
     BOOL targetNoPtrauthEnabled = NO;
+    BOOL syntheticActive = NO;
+    uint64_t syntheticExitTarget = 0;
     RCDuoPACSigner pacSigner;
     RCInitializePACSigner(&pacSigner);
     RCDuoExceptionMessage firstException = {0};
@@ -11564,6 +11696,229 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     BOOL pendingActive = YES;
     BOOL operationPassed = YES;
     RCDuoThreadState phaseOriginalState = firstException.state;
+    if (remoteBody && validReturnTrap && observedPID == targetPID &&
+        !operationError) {
+        void *synthMallocSym = dlsym(RTLD_DEFAULT, "malloc");
+        void *synthCreateSym = dlsym(RTLD_DEFAULT,
+            "pthread_create_suspended_np");
+        void *synthMachSym = dlsym(RTLD_DEFAULT, "pthread_mach_thread_np");
+        void *synthResumeSym = dlsym(RTLD_DEFAULT, "thread_resume");
+        void *synthExitSym = dlsym(RTLD_DEFAULT, "pthread_exit");
+        uint64_t synthScratch = 0, pthreadVal = 0, synthPortVal = 0;
+        uint64_t synthCreateRet = 0;
+        uint64_t synthThread = 0, synthTro = 0, synthOptions = 0;
+        uint64_t synthFlagsWord = 0, synthCtid32 = 0;
+        uint64_t synthAstWordAddr = 0, synthAstWord = 0;
+        uint64_t synthMachInfoAddr = 0, synthCodeAddr = 0;
+        uint64_t synthOrigMachInfo = 0, synthOrigCode = 0;
+        uint64_t synthResumeTarget = 0, synthExitTarget = 0;
+        uint32_t synthCtid = 0;
+        BOOL synthOK = YES;
+        if (!synthMallocSym || !synthCreateSym || !synthMachSym ||
+            !synthResumeSym || !synthExitSym) {
+            synthOK = NO;
+            operationError = RCError(55,
+                @"synthetic worker thread symbols were unavailable");
+        }
+        if (synthOK && (!RCDuoTranslateSharedCacheAddress(
+                &pacSigner, (uint64_t)(uintptr_t)synthResumeSym, YES,
+                &synthResumeTarget, &operationError, @"thread_resume") ||
+            !RCDuoTranslateSharedCacheAddress(
+                &pacSigner, (uint64_t)(uintptr_t)synthExitSym, YES,
+                &synthExitTarget, &operationError, @"pthread_exit"))) {
+            synthOK = NO;
+        }
+        if (synthOK && !RCDuoCallRemote(
+                &pacSigner, targetThread, targetOriginalOptions,
+                exceptionPort, &returnException, &pendingActive,
+                (uint64_t)(uintptr_t)synthMallocSym, 0x400, 0, 0, 0,
+                &synthScratch, logger, &operationError, @"synth-malloc")) {
+            synthOK = NO;
+        }
+        if (synthOK) {
+            synthScratch &= kDuoUserVAMask;
+            if (!synthScratch) {
+                synthOK = NO;
+                operationError = RCError(55,
+                    @"synthetic malloc returned null");
+            }
+        }
+        if (synthOK && !RCDuoCallRemote(
+                &pacSigner, targetThread, targetOriginalOptions,
+                exceptionPort, &returnException, &pendingActive,
+                (uint64_t)(uintptr_t)synthCreateSym, synthScratch, 0,
+                targetGetpid, 0, &synthCreateRet, logger, &operationError,
+                @"synth-create")) {
+            synthOK = NO;
+        }
+        if (synthOK && (int32_t)(uint32_t)synthCreateRet != 0) {
+            synthOK = NO;
+            operationError = RCError(55, [NSString stringWithFormat:
+                @"pthread_create_suspended_np failed result=%d",
+                (int32_t)(uint32_t)synthCreateRet]);
+        }
+        if (synthOK && !RCDuoReadTargetMemoryViaAperture(
+                targetProc, synthScratch, &pthreadVal, sizeof(pthreadVal),
+                logger, &operationError)) {
+            synthOK = NO;
+        }
+        if (synthOK) {
+            pthreadVal &= kDuoUserVAMask;
+            if (!pthreadVal) {
+                synthOK = NO;
+                operationError = RCError(55,
+                    @"synthetic pthread_t was null");
+            }
+        }
+        if (synthOK && !RCDuoCallRemote(
+                &pacSigner, targetThread, targetOriginalOptions,
+                exceptionPort, &returnException, &pendingActive,
+                (uint64_t)(uintptr_t)synthMachSym, pthreadVal, 0, 0, 0,
+                &synthPortVal, logger, &operationError,
+                @"synth-mach-port")) {
+            synthOK = NO;
+        }
+        if (synthOK && (!synthPortVal || synthPortVal > UINT32_MAX)) {
+            synthOK = NO;
+            operationError = RCError(55, [NSString stringWithFormat:
+                @"pthread_mach_thread_np returned invalid port=0x%llx",
+                (unsigned long long)synthPortVal]);
+        }
+        if (synthOK && !RCDuoResolveSyntheticThread(
+                targetTask, (mach_port_t)synthPortVal,
+                &synthThread, &synthTro, &synthCtid, &synthOptions,
+                &synthFlagsWord, &synthAstWordAddr, &synthAstWord,
+                &synthMachInfoAddr, &synthOrigMachInfo,
+                &synthCodeAddr, &synthOrigCode, logger, &operationError)) {
+            synthOK = NO;
+        }
+        (void)synthCtid32;
+        if (synthOK && !RCDuoEnableNoPtrauthThreadState(
+                synthThread, synthFlagsWord, logger, &operationError)) {
+            synthOK = NO;
+        }
+        unsigned synthAstShift = (o->thread_ast & 7U) * 8U;
+        uint64_t synthAstBit = (uint64_t)RCASTGuard << synthAstShift;
+        synthAstWord = synthAstWord | synthAstBit;
+        BOOL synthFieldsOK = NO;
+        for (unsigned attempt = 0; synthOK && attempt < 3; ++attempt) {
+            uint64_t ai = 0, ac = 0;
+            if (!RCWriteMonotonicMax64(synthMachInfoAddr, machInfo,
+                                       &operationError,
+                                       @"synth mach_exc info") ||
+                !RCWriteMonotonicMax64(synthCodeAddr, guardCode,
+                                       &operationError,
+                                       @"synth mach_exc code") ||
+                !RCRead64(synthMachInfoAddr, &ai, &operationError,
+                          @"synth mach_exc info readback") ||
+                !RCRead64(synthCodeAddr, &ac, &operationError,
+                          @"synth mach_exc code readback")) {
+                synthOK = NO;
+                break;
+            }
+            synthFieldsOK = (ai == machInfo && ac == guardCode);
+            if (synthFieldsOK) break;
+            usleep(20000);
+        }
+        if (synthOK && !synthFieldsOK) {
+            synthOK = NO;
+            operationError = RCError(55,
+                @"synthetic guard fields did not read back");
+        }
+        RCDuoTROPostWakePlan synthPostWake = {
+            .triggerAddress = synthAstWordAddr,
+            .triggerValue = synthAstWord,
+            .restoreAddress = { synthMachInfoAddr, synthCodeAddr },
+            .restoreValue = { synthOrigMachInfo, synthOrigCode },
+        };
+        if (synthOK) {
+            postWakeRestored = NO;
+            if (!RCSetExceptionPortWithTRODance(
+                    selfTask, targetTask, synthThread, synthTro, synthCtid,
+                    dummyThreadMach, dummyThread, dummyTro, masks,
+                    exceptionPort, EXCEPTION_STATE | MACH_EXCEPTION_CODES,
+                    ARM_THREAD_STATE64, &synthPostWake,
+                    &actionsMayBeInstalled, &dummyMutexSafe, NULL,
+                    logger, &operationError)) {
+                synthOK = NO;
+            }
+        }
+        RCDuoExceptionMessage synthExc = {0}, origReturnExc = {0};
+        if (synthOK && !RCDuoResumeSyntheticAndCollect(
+                targetThread, targetOriginalOptions, exceptionPort,
+                &returnException, synthResumeTarget, (uint32_t)synthPortVal,
+                guardCode, &synthExc, &origReturnExc, logger,
+                &operationError)) {
+            // Leave the original thread's return fault as the pending message
+            // so cleanup can still restore it.
+            returnException = origReturnExc;
+            returnExceptionReceived = YES;
+            returnExceptionReplied = NO;
+            synthOK = NO;
+        }
+        if (synthOK) {
+            if (!RCDuoWorkerIOTRORestore(gRCDuoWorkerIO,
+                                         &operationError)) {
+                synthOK = NO;
+            } else {
+                postWakeRestored = YES;
+            }
+        }
+        if (synthOK) {
+            if (!(synthExc.state.flags & RCArmThreadState64NoPtrauth) ||
+                !synthExc.state.pc ||
+                synthExc.state.pc > kDuoUserVAMask ||
+                !synthExc.state.sp ||
+                synthExc.state.sp > kDuoUserVAMask) {
+                operationError = RCError(174, [NSString stringWithFormat:
+                    @"synthetic guard state was not canonical NO_PTRAUTH: pc=0x%016llx sp=0x%016llx flags=0x%x",
+                    (unsigned long long)synthExc.state.pc,
+                    (unsigned long long)synthExc.state.sp,
+                    synthExc.state.flags]);
+                synthOK = NO;
+            }
+        }
+        if (synthOK) {
+            if (!RCPrepareCrossProcessExceptionReply(
+                    targetThread, targetOriginalOptions,
+                    @"synth-restore-orig", logger, &operationError) ||
+                !RCReplyException(&origReturnExc, &firstException.state,
+                                  &operationError,
+                                  @"original thread restore")) {
+                synthOK = NO;
+            } else {
+                RCLog(logger,
+                      @"RC DUO SYNTH original_restored=1 thread=0x%016llx synth=0x%016llx",
+                      (unsigned long long)targetThread,
+                      (unsigned long long)synthThread);
+            }
+        }
+        if (synthOK) {
+            targetThread = synthThread;
+            targetTro = synthTro;
+            targetCtid = synthCtid;
+            targetOriginalOptions = synthOptions;
+            returnException = synthExc;
+            returnExceptionReceived = YES;
+            returnExceptionReplied = NO;
+            pendingActive = YES;
+            syntheticActive = YES;
+            syntheticExitTarget = synthExitTarget;
+            targetNoPtrauthEnabled = YES;
+            RCLog(logger,
+                  @"RC DUO SYNTH switched=1 thread=0x%016llx orig=0x%016llx opts=0x%016llx",
+                  (unsigned long long)targetThread,
+                  (unsigned long long)phaseOriginalState.pc,
+                  (unsigned long long)targetOriginalOptions);
+        }
+        if (!synthOK) {
+            if (!operationError) operationError = RCError(55,
+                @"synthetic worker thread setup failed");
+            RCLog(logger,
+                  @"RC DUO SYNTH setup_failed=1 error=%@",
+                  operationError.localizedDescription ?: @"unknown");
+        }
+    }
     if ((runOverlay || remoteBody) && validReturnTrap &&
         observedPID == targetPID) {
         if (remoteBody) {
@@ -11585,6 +11940,59 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         operationError = RCError(46, [NSString stringWithFormat:
             @"remote getpid preflight returned %d, expected %d",
             observedPID, targetPID]);
+    }
+    if (syntheticActive) {
+        BOOL synthBodyOK = operationPassed && !operationError;
+        if (guardPatched) {
+            if (RCWrite64(guardWordAddress, originalGuardWord, NULL,
+                          @"synthetic task_exc_guard restore")) {
+                guardPatched = NO;
+                RCLog(logger,
+                      @"RC DUO CLEANUP guard_restored=1 exact_store=1 synth=1");
+            } else {
+                RCLog(logger,
+                      @"RC DUO CLEANUP guard_restore_failed=1 reboot_required=1");
+            }
+        }
+        if (pendingActive) {
+            RCDuoThreadState exitState = returnException.state;
+            exitState.flags &= ~(RCArmThreadState64IBSignedLR |
+                                 RCArmThreadState64KernelSignedPC |
+                                 RCArmThreadState64KernelSignedLR);
+            memset(exitState.x, 0, 8 * sizeof(exitState.x[0]));
+            exitState.pc = syntheticExitTarget;
+            exitState.lr = UINT64_C(0x401);
+            exitState.x[0] = 0;
+            if (RCPrepareCrossProcessExceptionReply(
+                    targetThread, targetOriginalOptions, @"synth-exit",
+                    logger, &operationError) &&
+                RCReplyException(&returnException, &exitState,
+                                 &operationError,
+                                 @"synthetic thread exit")) {
+                pendingActive = NO;
+                returnExceptionReplied = YES;
+                RCLog(logger,
+                      @"RC DUO SYNTH exited=1 thread=0x%016llx",
+                      (unsigned long long)targetThread);
+            } else {
+                synthBodyOK = NO;
+            }
+        }
+        returnExceptionReceived = NO;
+        returnExceptionReplied = YES;
+        validReturnTrap = YES;
+        if (synthBodyOK) {
+            if (remotePID) *remotePID = observedPID;
+            RCLog(logger,
+                  @"RC DUO PASS function=inject-body-synth name=%s pid=%d thread=0x%016llx restore=original-running synth-exit handler=retained",
+                  targetNameBuffer, observedPID,
+                  (unsigned long long)targetThread);
+            success = YES;
+        } else if (!operationError) {
+            operationError = RCError(171,
+                @"remote session body failed on synthetic thread");
+        }
+        goto cleanup;
     }
     returnExceptionReplied = !pendingActive;
     if (pendingActive) {
