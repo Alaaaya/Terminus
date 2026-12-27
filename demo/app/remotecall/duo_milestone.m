@@ -11645,6 +11645,9 @@ static BOOL RCDuoInjectDylibBodyLocal(
     krw_log_block_t logger, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     NSError *operationError = nil, *sessionError = nil;
+    NSError *swapSessionError = nil, *textvpRestoreError = nil,
+        *textoffRestoreError = nil, *cleanupTextvpError = nil,
+        *cleanupTextoffError = nil;
     BOOL success = NO, csflagsPatched = NO, readOK = NO, sessionEnded = NO;
     uint64_t ro = 0, rawRo = 0, originalQword = 0, readbackQword = 0;
     uint64_t csflagsPA = 0, csflagsAlias = 0;
@@ -11857,7 +11860,7 @@ static BOOL RCDuoInjectDylibBodyLocal(
                  @"target p_textvp") &&
         RCRead64(targetProc + 0x540, &targetRawTextoff, &operationError,
                  @"target p_textoff");
-    NSError *swapSessionError = nil;
+    swapSessionError = nil;
     BOOL swapEnded = RCReadSessionEnd(&swapSessionError,
                                       @"textvp swap read");
     if (!swapEnded && swapReadOK) {
@@ -11901,24 +11904,24 @@ static BOOL RCDuoInjectDylibBodyLocal(
             &operationError, @"local-dlopen");
     /* Restore TikTok's executable vnode immediately after dlopen. */
     if (textvpSwapped) {
-        NSError *restoreErr = nil;
-        if (!RCWrite64(targetProc + 0x538, targetRawTextvp, &restoreErr,
-                       @"textvp restore")) {
+        textvpRestoreError = nil;
+        if (!RCWrite64(targetProc + 0x538, targetRawTextvp,
+                       &textvpRestoreError, @"textvp restore")) {
             RCLog(logger, @"RC DUO INJECT textvp_restore=FAIL error=%@",
-                  restoreErr.localizedDescription ?: @"unknown");
-            if (!operationError) operationError = restoreErr;
+                  textvpRestoreError.localizedDescription ?: @"unknown");
+            if (!operationError) operationError = textvpRestoreError;
         } else {
             textvpSwapped = NO;
             RCLog(logger, @"RC DUO INJECT textvp_restored=1");
         }
     }
     if (textoffSwapped) {
-        NSError *restoreErr = nil;
-        if (!RCWrite64(targetProc + 0x540, targetRawTextoff, &restoreErr,
-                       @"textoff restore")) {
+        textoffRestoreError = nil;
+        if (!RCWrite64(targetProc + 0x540, targetRawTextoff,
+                       &textoffRestoreError, @"textoff restore")) {
             RCLog(logger, @"RC DUO INJECT textoff_restore=FAIL error=%@",
-                  restoreErr.localizedDescription ?: @"unknown");
-            if (!operationError) operationError = restoreErr;
+                  textoffRestoreError.localizedDescription ?: @"unknown");
+            if (!operationError) operationError = textoffRestoreError;
         } else {
             textoffSwapped = NO;
         }
@@ -11939,20 +11942,20 @@ static BOOL RCDuoInjectDylibBodyLocal(
     success = YES;
 cleanup:
     if (textvpSwapped) {
-        NSError *err = nil;
-        if (RCWrite64(targetProc + 0x538, targetRawTextvp, &err,
-                      @"cleanup textvp restore")) {
+        cleanupTextvpError = nil;
+        if (RCWrite64(targetProc + 0x538, targetRawTextvp,
+                      &cleanupTextvpError, @"cleanup textvp restore")) {
             textvpSwapped = NO;
             RCLog(logger, @"RC DUO INJECT cleanup_textvp_restored=1");
         } else {
             RCLog(logger, @"RC DUO INJECT cleanup_textvp_restore_failed=1");
-            if (!operationError) operationError = err;
+            if (!operationError) operationError = cleanupTextvpError;
         }
     }
     if (textoffSwapped) {
-        NSError *err = nil;
-        if (RCWrite64(targetProc + 0x540, targetRawTextoff, &err,
-                      @"cleanup textoff restore")) {
+        cleanupTextoffError = nil;
+        if (RCWrite64(targetProc + 0x540, targetRawTextoff,
+                      &cleanupTextoffError, @"cleanup textoff restore")) {
             textoffSwapped = NO;
         }
     }
