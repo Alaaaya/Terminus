@@ -178,3 +178,9 @@ FOUNDATION_EXPORT BOOL krw_duo_inject_dylib(
     krw_log_block_t _Nullable logger, NSError **error);
 
 NS_ASSUME_NONNULL_END
+
+/// Escapes the Demo app's own iOS sandbox in-process via the user's exact
+/// 24A446 sandbox extension list so payload staging can write into the target
+/// application's own container directly.
+FOUNDATION_EXPORT BOOL krw_duo_escape_sandbox(
+    krw_log_block_t _Nullable logger, NSError **error);

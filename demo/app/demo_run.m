@@ -79,6 +79,12 @@ static BOOL RunDuo(void (^report)(DemoPhase))
                     @"injection payload missing"}];
             DemoLogLine(@"Dylib injection skipped: payload missing");
         } else {
+            NSError *sbxError = nil;
+            BOOL sbxEscaped = krw_duo_escape_sandbox(
+                ^(NSString *line) { DemoLogLine(line); }, &sbxError);
+            DemoLogLine([NSString stringWithFormat:
+                @"Sandbox escape pass=%d error=%@",
+                sbxEscaped, sbxError.localizedDescription ?: @"none"]);
             NSError *injectError = nil;
             BOOL injected = krw_duo_inject_dylib("TikTok", payload,
                 ^(NSString *line) { DemoLogLine(line); }, &injectError);
