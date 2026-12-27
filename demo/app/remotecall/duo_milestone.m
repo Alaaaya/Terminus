@@ -10630,7 +10630,6 @@ static BOOL RCDuoInjectDylibBody(
         readOK = RCDuoWalkPmapVA(kernelPmap, ro + 0x20,
                                  &csflagsPA, &csflagsAlias,
                                  logger, &operationError);
-    }
         if (readOK) {
             uint64_t aliasQword = 0;
             readOK = RCRead64(csflagsAlias, &aliasQword, &operationError,
@@ -10642,8 +10641,8 @@ static BOOL RCDuoInjectDylibBody(
             }
             if (readOK) {
                 RCLog(logger,
-                      @"RC DUO INJECT csflags_alias ro=0x%016llx pa=0x%016llx alias=0x%016llx aperture=0x%016llx",
-                      ro, csflagsPA, csflagsAlias, selfDelta);
+                      @"RC DUO INJECT csflags_alias ro=0x%016llx pa=0x%016llx alias=0x%016llx pmap=0x%016llx",
+                      ro, csflagsPA, csflagsAlias, kernelPmap);
             }
         }
     }
