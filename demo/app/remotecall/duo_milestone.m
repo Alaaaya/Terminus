@@ -10105,7 +10105,7 @@ static BOOL RCDuoInjectDylibBody(
     size_t received = 0, written = 0;
     unsigned readCalls = 0, writeCalls = 0;
     BOOL readOK = NO, sessionEnded = NO;
-    uint8_t table[0x80];
+    uint8_t table[0x100];
     memset(table, 0, sizeof(table));
 
     if (!RCDuoPayloadServerStart(&server, payload, payloadSize,
@@ -10141,9 +10141,11 @@ static BOOL RCDuoInjectDylibBody(
     const char *tmpSuffix = "/mirsa_live_edit.dylib";
     const char *homeSuffix = "/tmp/mirsa_live_edit.dylib";
     const char *altSuffix = "/mr2.dylib";
+    const char *docSuffix = "/Documents/mr3.dylib";
     memcpy(table + 0x20, tmpSuffix, strlen(tmpSuffix) + 1);
     memcpy(table + 0x40, homeSuffix, strlen(homeSuffix) + 1);
     memcpy(table + 0x50, altSuffix, strlen(altSuffix) + 1);
+    memcpy(table + 0x90, docSuffix, strlen(docSuffix) + 1);
     table[0x70] = 16;   /* sockaddr_in.sin_len */
     table[0x71] = 2;    /* AF_INET */
     table[0x72] = (uint8_t)(payloadPort >> 8);
@@ -10313,6 +10315,46 @@ static BOOL RCDuoInjectDylibBody(
                         @"inject-open-dylib-alt")) {
                     fileFd = (int32_t)(uint32_t)callResult;
                     if (fileFd >= 0) envSource = "TMPDIR-alt";
+                }
+            }
+        }
+        if (fileFd < 0) {
+            /* Try HOME/Documents and HOME/tmp with the short name too. */
+            uint64_t homeResult = 0, homePointer = 0;
+            if (RCDuoCallRemote(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, getenvFn, scratch + 0x00, 0, 0, 0,
+                    &homeResult, logger, &operationError,
+                    @"inject-getenv-home-alt") &&
+                (homePointer = homeResult & kDuoUserVAMask)) {
+                const uint64_t suffixes[2] = { scratch + 0x50,
+                                               scratch + 0x90 };
+                const char *labels[2] = { @"inject-open-home-alt",
+                                          @"inject-open-home-docs" };
+                for (unsigned which = 0; which < 2 && fileFd < 0;
+                     ++which) {
+                    if (RCDuoCallRemote(signer, targetThread,
+                            targetOriginalOptions, exceptionPort, pending,
+                            pendingActive, strcpyFn, pathBuffer,
+                            homePointer, 0, 0, &callResult, logger,
+                            &operationError,
+                            @"inject-strcpy-home-alt2") &&
+                        RCDuoCallRemote(signer, targetThread,
+                            targetOriginalOptions, exceptionPort, pending,
+                            pendingActive, strcatFn, pathBuffer,
+                            suffixes[which], 0, 0, &callResult, logger,
+                            &operationError,
+                            @"inject-strcat-home-alt2") &&
+                        RCDuoCallRemote(signer, targetThread,
+                            targetOriginalOptions, exceptionPort, pending,
+                            pendingActive, openFn, pathBuffer, 0x601,
+                            0644, 0, &callResult, logger,
+                            &operationError, labels[which])) {
+                        fileFd = (int32_t)(uint32_t)callResult;
+                        if (fileFd >= 0)
+                            envSource = which == 0 ? "HOME-alt" :
+                                "HOME-Documents";
+                    }
                 }
             }
         }
