@@ -11000,10 +11000,14 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
      * mach_msg sleeper. */
     uint64_t scanThread = firstThread;
     uint64_t selectedThread = 0, selectedPrev = 0;
-    uint64_t parkedThread = 0, parkedPrev = 0;
+    uint64_t runnableThread = 0, runnablePrev = 0;
+    uint64_t timerThread = 0, timerPrev = 0;
+    uint64_t timerPlainThread = 0, timerPlainPrev = 0;
     uint32_t selectedCtid = 0, selectedState = 0;
-    uint32_t parkedCtid = 0, parkedState = 0;
-    unsigned parkedIndex = 0;
+    uint32_t runnableCtid = 0, runnableState = 0;
+    uint32_t timerCtid = 0, timerState = 0;
+    uint32_t timerPlainCtid = 0, timerPlainState = 0;
+    unsigned runnableIndex = 0, timerIndex = 0, timerPlainIndex = 0;
     int selectedScore = -1;
     unsigned scannedThreads = 0;
     for (unsigned scanIndex = 0; scanIndex < 128 &&
@@ -11061,34 +11065,61 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         /* The first task thread is the main thread and early indices are
          * long-lived framework threads; stalling either for the whole
          * multi-second RemoteCall chain can trip a foreground watchdog and
-         * get the target killed.  Keep the last (newest) idle non-main
-         * worker that is parked on an untimed wait instead. */
-        BOOL scanParkedWorker = scanIndex > 0 && scanActive && scanStarted &&
-            !scanTerminated && scanSuspend == 0 &&
-            (scanState & 0x2) == 0 &&
-            (scanState & 0x1) != 0 && (scanState & 0x40) == 0 &&
-            (scanTimer & 0x1) == 0;
-        if (scanParkedWorker) {
-            parkedThread = scanThread;
-            parkedPrev = rawPrev;
-            parkedCtid = scanCtid;
-            parkedState = scanState;
-            parkedIndex = scanIndex;
+         * get the target killed.  Prefer the newest non-main thread that can
+         * actually service AST_GUARD promptly: a runnable thread, or a
+         * timer-armed sleeper (an untimed sleeper may never wake to take the
+         * pending AST).  Among timers, prefer a plain wait over a
+         * TH_WAIT_REPORT run-loop-style wait. */
+        BOOL scanEligible = scanIndex > 0 && scanActive && scanStarted &&
+            !scanTerminated && scanSuspend == 0 && (scanState & 0x2) == 0;
+        if (scanEligible && (scanState & 0x4) != 0) {
+            runnableThread = scanThread;
+            runnablePrev = rawPrev;
+            runnableCtid = scanCtid;
+            runnableState = scanState;
+            runnableIndex = scanIndex;
+        }
+        if (scanEligible && (scanTimer & 0x1) != 0) {
+            timerThread = scanThread;
+            timerPrev = rawPrev;
+            timerCtid = scanCtid;
+            timerState = scanState;
+            timerIndex = scanIndex;
+            if ((scanState & 0x40) == 0) {
+                timerPlainThread = scanThread;
+                timerPlainPrev = rawPrev;
+                timerPlainCtid = scanCtid;
+                timerPlainState = scanState;
+                timerPlainIndex = scanIndex;
+            }
         }
         if (!nextThread || nextThread == scanThread) break;
         scanThread = nextThread;
     }
-    if (parkedThread) {
-        selectedThread = parkedThread;
-        selectedPrev = parkedPrev;
-        selectedCtid = parkedCtid;
-        selectedState = parkedState;
-        selectedScore = 1;
-        targetPick = "latest-parked-worker";
+    if (runnableThread) {
+        selectedThread = runnableThread;
+        selectedPrev = runnablePrev;
+        selectedCtid = runnableCtid;
+        selectedState = runnableState;
+        selectedScore = 3;
+        targetPick = "latest-runnable";
         RCLog(logger,
-              @"RC DUO THREADS parked_worker index=%u thread=0x%016llx ctid=0x%x state=0x%x",
-              parkedIndex, (unsigned long long)parkedThread,
-              parkedCtid, parkedState);
+              @"RC DUO THREADS latest_runnable index=%u thread=0x%016llx ctid=0x%x state=0x%x",
+              runnableIndex, (unsigned long long)runnableThread,
+              runnableCtid, runnableState);
+    } else if (timerPlainThread || timerThread) {
+        BOOL plain = timerPlainThread != 0;
+        selectedThread = plain ? timerPlainThread : timerThread;
+        selectedPrev = plain ? timerPlainPrev : timerPrev;
+        selectedCtid = plain ? timerPlainCtid : timerCtid;
+        selectedState = plain ? timerPlainState : timerState;
+        selectedScore = 2;
+        targetPick = plain ? "latest-timer-plain" : "latest-timer-armed";
+        RCLog(logger,
+              @"RC DUO THREADS latest_timer index=%u plain=%d thread=0x%016llx ctid=0x%x state=0x%x",
+              plain ? timerPlainIndex : timerIndex, plain ? 1 : 0,
+              (unsigned long long)selectedThread, selectedCtid,
+              selectedState);
     }
     if (!selectedThread) {
         selectedThread = firstThread;
