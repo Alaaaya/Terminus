@@ -390,7 +390,7 @@ static void *RCDuoMutexWakeThread(void *rawContext) {
     }
     int phase = RCDuoMutexWakeReady;
     while (phase == RCDuoMutexWakeReady) {
-        __asm__ volatile("yield");
+        usleep(200);
         phase = atomic_load_explicit(&context->phase, memory_order_acquire);
     }
     if (phase == RCDuoMutexWakeRun) {
@@ -1672,7 +1672,7 @@ static void *RCDuoSignalInjectionThread(void *rawContext) {
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     while (atomic_load_explicit(&context->phase,
                                 memory_order_acquire) == 1) {
-        __asm__ volatile("yield");
+        usleep(500);
     }
     return NULL;
 }
@@ -8279,7 +8279,7 @@ static void *RCDuoOwnedSavedStateThread(void *rawContext) {
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     while (atomic_load_explicit(&context->phase,
                                 memory_order_acquire) < 2) {
-        __asm__ volatile("yield");
+        usleep(500);
     }
     RCDuoOwnedSavedStateTrap();
     atomic_store_explicit(&context->phase, -1, memory_order_release);
@@ -8776,7 +8776,7 @@ static void *RCDuoRunningPACProbeThread(void *rawContext) {
                           memory_order_relaxed);
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     while (atomic_load_explicit(&context->phase, memory_order_acquire) < 2)
-        __asm__ volatile("yield");
+        usleep(500);
     uint64_t value = UINT64_C(0x401);
     uint64_t modifier = UINT64_C(0x7481000000000000);
     __asm__ volatile(
@@ -8790,7 +8790,7 @@ static void *RCDuoRunningPACProbeThread(void *rawContext) {
     atomic_store_explicit(&context->signedValue, value,
                           memory_order_relaxed);
     atomic_store_explicit(&context->phase, 3, memory_order_release);
-    for (;;) __asm__ volatile("yield");
+    for (;;) usleep(500);
 }
 
 static BOOL RCRunningPACProbe(uint64_t selfTask, uint64_t ropKey,
@@ -8877,9 +8877,12 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
                           memory_order_relaxed);
     atomic_store_explicit(&context->phase, 1, memory_order_release);
     for (;;) {
+        /* Sleep between polls: this thread lives for the rest of the
+         * process, and a yield spin here burns a full CPU core in the
+         * background until iOS kills the app for CPU usage. */
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) != 2)
-            __asm__ volatile("yield");
+            usleep(500);
         uint64_t first = atomic_load_explicit(&context->first,
                                                memory_order_relaxed);
         uint64_t firstModifier = atomic_load_explicit(
@@ -8914,7 +8917,7 @@ static void *RCDuoCooperativePACThread(void *rawContext) {
         atomic_store_explicit(&context->phase, 3, memory_order_release);
         while (atomic_load_explicit(&context->phase,
                                     memory_order_acquire) == 3)
-            __asm__ volatile("yield");
+            usleep(500);
     }
 }
 
