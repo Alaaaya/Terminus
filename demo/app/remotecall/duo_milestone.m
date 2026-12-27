@@ -10229,7 +10229,7 @@ static BOOL RCDuoWalkPmapVA(
 static BOOL RCDuoReadTargetMemoryViaAperture(
     uint64_t targetProc, uint64_t va, void *out, size_t size,
     krw_log_block_t logger, NSError **error) {
-    if (!targetProc || !out || !size || size > 0x100) return NO;
+    if (!targetProc || !out || !size || size > 0x4000) return NO;
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     const uint64_t pageMask = UINT64_C(0x3fff);
     uint64_t rawRo = 0, ro = 0, rawTask = 0, task = 0;
@@ -11554,10 +11554,12 @@ static void RCDuoLogRemoteDlerror(
     RCLog(logger, @"RC DUO INJECT dlerror_len=%llu %@",
           (unsigned long long)errorLength, label);
     if (errorLength == 0) return;
-    char errBuf[260];
+    char errBuf[1600];
     memset(errBuf, 0, sizeof(errBuf));
     size_t toRead = (size_t)errorLength + 1;
-    if (toRead > 256) toRead = 256;
+    if (toRead > sizeof(errBuf) - 1) toRead = sizeof(errBuf) - 1;
+    size_t pageRemain = (size_t)(0x4000 - (errorString & 0x3fff));
+    if (toRead > pageRemain) toRead = pageRemain;
     if (RCDuoReadTargetMemoryViaAperture(targetProc, errorString,
             errBuf, toRead, logger, NULL)) {
         errBuf[sizeof(errBuf) - 1] = 0;
