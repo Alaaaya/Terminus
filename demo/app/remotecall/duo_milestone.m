@@ -17,6 +17,7 @@
 #import <sys/proc.h>
 #import <sys/sysctl.h>
 #import <sys/ucontext.h>
+#import <stdlib.h>
 #import <unistd.h>
 
 /* Deprecated from the public SDK, but still exported by libSystem on the
@@ -10427,6 +10428,205 @@ cleanup:
     if (!success) {
         RCLog(logger, @"RC DUO FAIL error=%@",
               operationError.localizedDescription ?: @"unknown");
+    }
+    return success;
+}
+
+enum {
+    RCDiagProcessLimit = 1024,
+    RCDiagKinfoLimit = 256,
+};
+
+typedef struct {
+    uint32_t pid;
+    uint32_t pidValid;
+    uint32_t nameValid;
+    uint32_t roValid;
+    uint32_t fieldsValid;
+    char comm[17];
+    uint64_t proc;
+    uint64_t ro;
+    uint64_t fields[6];
+} RCDiagProcessRecord;
+
+static void RCDiagLogKinfo(krw_log_block_t logger) {
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t len = 0;
+    errno = 0;
+    int queryKR = sysctl(mib, 4, NULL, &len, NULL, 0);
+    int queryErrno = errno;
+    RCLog(logger, @"RC DIAG KINFO query=%d len=%zu errno=%d",
+          queryKR, len, queryErrno);
+    if (queryKR != 0 || len == 0 || len > 4 * 1024 * 1024) return;
+    void *buf = malloc(len);
+    if (!buf) return;
+    errno = 0;
+    int readKR = sysctl(mib, 4, buf, &len, NULL, 0);
+    int readErrno = errno;
+    if (readKR != 0) {
+        RCLog(logger, @"RC DIAG KINFO read_failed errno=%d", readErrno);
+        free(buf);
+        return;
+    }
+    size_t count = len / sizeof(struct kinfo_proc);
+    RCLog(logger, @"RC DIAG KINFO count=%zu", count);
+    struct kinfo_proc *kp = (struct kinfo_proc *)buf;
+    for (size_t i = 0; i < count && i < RCDiagKinfoLimit; ++i) {
+        char comm[17] = {0};
+        memcpy(comm, kp[i].kp_proc.p_comm, 16);
+        RCLog(logger, @"RC DIAG KINFO_ENTRY pid=%d comm=%s",
+              kp[i].kp_proc.p_pid, comm);
+    }
+    free(buf);
+}
+
+BOOL krw_duo_diag_list_processes(krw_log_block_t logger, NSError **error) {
+    if (!krw_duo_remotecall_milestone_is_supported() || !krw_is_ready()) {
+        if (error) *error = RCError(201,
+            @"process diagnostics require exact Duo KRW");
+        return NO;
+    }
+    KRWInfo info = krw_info();
+    const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
+    NSError *operationError = nil;
+    gRCProcFindLogger = logger;
+    BOOL readSessionOpen = NO;
+    BOOL success = NO;
+    RCDiagProcessRecord *records = calloc(RCDiagProcessLimit,
+                                          sizeof(*records));
+    size_t recordCount = 0;
+    if (!records) {
+        if (error) *error = RCError(202, @"diagnostic allocation failed");
+        return NO;
+    }
+    pid_t selfPID = getpid();
+
+    RCLog(logger,
+        @"RC DIAG BEGIN self_pid=%d slide=0x%016llx proc_pid_off=0x%x proc_name_off=0x%x proc_ro_off=0x%x hash_link_off=0x%x",
+        selfPID, info.kernelSlide, o->proc_pid, o->proc_name,
+        o->proc_ro, o->proc_pid_hash_link);
+    RCDiagLogKinfo(logger);
+
+    if (!RCReadSessionBegin(&operationError,
+                            @"process diagnostics")) goto cleanup;
+    readSessionOpen = YES;
+
+    uint64_t descriptor = 0;
+    if (!RCRead64(o->pid_hash_descriptor + info.kernelSlide,
+                  &descriptor, &operationError,
+                  @"diag PID hash descriptor")) goto cleanup;
+    unsigned shift = (unsigned)((descriptor >> 48) & 0x3f);
+    if (shift < 32 || shift > 63) {
+        operationError = RCError(21, @"invalid PID hash shift");
+        goto cleanup;
+    }
+    uint64_t mask = UINT64_MAX >> shift;
+    if (mask < 7 || mask > 0x1ff || (mask & (mask + 1)) != 0) {
+        operationError = RCError(22, @"invalid PID hash mask");
+        goto cleanup;
+    }
+    uint64_t table = descriptor | UINT64_C(0x00ff000000000000);
+    size_t bucketCount = (size_t)mask + 1;
+    if (!RCIsKernelPointer(table)) {
+        operationError = RCError(23, @"unsafe PID hash table");
+        goto cleanup;
+    }
+    uint64_t buckets[512] = {0};
+    if (!RCRead(table, buckets, bucketCount * sizeof(uint64_t),
+                &operationError,
+                @"diag PID hash bucket table")) goto cleanup;
+
+    unsigned visited = 0;
+    for (size_t bucket = 0; bucket < bucketCount &&
+         recordCount < RCDiagProcessLimit; ++bucket) {
+        uint64_t rawLink = buckets[bucket];
+        for (unsigned chain = 0; chain < 64 && rawLink &&
+             recordCount < RCDiagProcessLimit; ++chain) {
+            uint64_t link = RCPointerForAccess(rawLink);
+            if (!RCIsKernelPointer(link) ||
+                link < o->proc_pid_hash_link) break;
+            uint64_t proc = link - o->proc_pid_hash_link;
+            ++visited;
+            RCDiagProcessRecord *rec = &records[recordCount];
+            memset(rec, 0, sizeof(*rec));
+            rec->proc = proc;
+            NSError *fieldError = nil;
+            uint32_t pid = UINT32_MAX;
+            rec->pidValid = RCRead32(proc + o->proc_pid, &pid,
+                                     &fieldError, @"diag p_pid");
+            rec->pid = pid;
+            rec->nameValid = RCRead(proc + o->proc_name, rec->comm,
+                                    sizeof(rec->comm) - 1, &fieldError,
+                                    @"diag p_comm");
+            uint64_t ro = 0;
+            BOOL roRead = RCRead64(proc + o->proc_ro, &ro, &fieldError,
+                                   @"diag p_proc_ro");
+            uint64_t roPtr = RCPointerForAccess(ro);
+            rec->ro = roPtr;
+            if (roRead && RCIsKernelPointer(roPtr)) {
+                rec->roValid = 1;
+                rec->fieldsValid = RCRead(roPtr + 0x10, rec->fields,
+                                          sizeof(rec->fields), &fieldError,
+                                          @"diag proc_ro fields");
+            }
+            if (rec->pidValid && rec->pid == (uint32_t)selfPID) {
+                RCLog(logger,
+                    @"RC DIAG SELF pid=%u proc=0x%016llx comm=%s",
+                    rec->pid, (unsigned long long)proc,
+                    rec->nameValid ? rec->comm : @"?");
+            }
+            ++recordCount;
+            NSError *nextError = nil;
+            if (!RCRead64(link, &rawLink, &nextError,
+                          @"diag PID hash next")) break;
+        }
+    }
+    if (!RCReadSessionEnd(&operationError,
+                          @"process diagnostics")) {
+        readSessionOpen = NO;
+        goto cleanup;
+    }
+    readSessionOpen = NO;
+
+    RCLog(logger,
+        @"RC DIAG HASH desc=0x%016llx shift=%u mask=0x%llx table=0x%016llx buckets=%zu visited=%u records=%zu",
+        descriptor, shift, mask, table, bucketCount, visited, recordCount);
+    for (size_t i = 0; i < recordCount; ++i) {
+        const RCDiagProcessRecord *rec = &records[i];
+        RCLog(logger,
+            @"RC DIAG PROC pid=%u pid_ok=%u comm=%s name_ok=%u proc=0x%016llx ro=0x%016llx ro_ok=%u fields_ok=%u q10=0x%016llx q18=0x%016llx q20=0x%016llx q28=0x%016llx q30=0x%016llx q38=0x%016llx",
+            rec->pid, rec->pidValid,
+            rec->nameValid ? rec->comm : @"?", rec->nameValid,
+            (unsigned long long)rec->proc, (unsigned long long)rec->ro,
+            rec->roValid, rec->fieldsValid,
+            (unsigned long long)rec->fields[0],
+            (unsigned long long)rec->fields[1],
+            (unsigned long long)rec->fields[2],
+            (unsigned long long)rec->fields[3],
+            (unsigned long long)rec->fields[4],
+            (unsigned long long)rec->fields[5]);
+    }
+    RCLog(logger, @"RC DIAG SUMMARY records=%zu visited=%u self_pid=%d",
+          recordCount, visited, selfPID);
+    success = YES;
+
+cleanup:
+    if (readSessionOpen) {
+        NSError *endError = nil;
+        if (!RCReadSessionEnd(&endError,
+                              @"process diagnostics cleanup") &&
+            !operationError) {
+            operationError = endError;
+        }
+    }
+    free(records);
+    if (!success) {
+        RCLog(logger, @"RC DIAG FAIL error=%@",
+              operationError.localizedDescription ?: @"unknown");
+        if (error) *error = operationError ?: RCError(203,
+            @"process diagnostics failed");
+    } else {
+        RCLog(logger, @"RC DIAG PASS");
     }
     return success;
 }

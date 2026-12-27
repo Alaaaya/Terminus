@@ -55,6 +55,15 @@ static BOOL RunDuo(void (^report)(DemoPhase))
     NSError *error = nil;
     BOOL connected = RCDuoWorkerIOConnect(&io, NULL, &error);
     BOOL attached = connected && krw_duo_attach_worker_io(&io, &error);
+    if (attached) {
+        NSError *diagError = nil;
+        BOOL diagPassed = krw_duo_diag_list_processes(
+            ^(NSString *line) { DemoLog(line); }, &diagError);
+        DemoLog([NSString stringWithFormat:
+            @"Diagnostic process list pass=%d error=%@",
+            diagPassed,
+            diagError.localizedDescription ?: @"none"]);
+    }
     BOOL passed = attached && krw_duo_remote_call(^(NSInteger stage) {
         ReportRemoteCallStage(report, stage);
     }, ^(NSString *line) {

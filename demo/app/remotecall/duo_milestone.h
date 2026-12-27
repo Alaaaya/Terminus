@@ -148,6 +148,13 @@ FOUNDATION_EXPORT BOOL krw_duo_pmap_alias_probe(
 FOUNDATION_EXPORT BOOL krw_duo_signal_call_probe(
     krw_log_block_t _Nullable logger, NSError **error);
 
+/// Read-only diagnostic: enumerates live processes through the verified PID
+/// hash descriptor and logs PID, p_comm, proc/proc_ro pointers, and the raw
+/// proc_ro data fields (including the candidate p_csflags word). It also logs
+/// what kern.proc.all exposes to this sandbox. It never modifies kernel state.
+FOUNDATION_EXPORT BOOL krw_duo_diag_list_processes(
+    krw_log_block_t _Nullable logger, NSError **error);
+
 /// Experimental RemoteCall milestone. Its worker session and target exception
 /// action require explicit lifetime management after a target run.
 FOUNDATION_EXPORT BOOL krw_duo_remotecall_getpid(
