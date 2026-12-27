@@ -985,6 +985,37 @@ static BOOL RCIOWorkerTROScript(
     RCIOWorkerDiag(
         "RC DUO WORKER_IO script_signature=PASS sp=0x%016llx slot=0x%016llx\n",
         result.kernelSP, result.troSlot);
+    /* Do not overwrite the mutex until the helper has actually parked behind
+     * the forged owner (owner still this ctid, NEEDS_WAKEUP set, no MCS
+     * tails).  Overwriting it while the helper is still between the stack
+     * spill and thread_block can race with its ilk_unlock and strand the
+     * helper forever. */
+    BOOL parked = NO;
+    uint64_t parkedWord = 0;
+    for (unsigned attempt = 1; attempt <= 100; ++attempt) {
+        if (RCIOWorkerRead64(plan.dummyMutex, &parkedWord,
+                             "parked-mutex")) {
+            uint32_t state = (uint32_t)parkedWord;
+            uint32_t owner = state & UINT32_C(0x0fffffff);
+            uint32_t flags = state & UINT32_C(0xf0000000);
+            uint32_t tails = (uint32_t)(parkedWord >> 32);
+            if (owner == plan.ownerCtid &&
+                flags == UINT32_C(0x40000000) && tails == 0) {
+                parked = YES;
+                break;
+            }
+        }
+        usleep(20000);
+    }
+    if (!parked) {
+        RCIOWorkerDiag(
+            "RC DUO WORKER_IO script_parked=FAIL word=0x%016llx owner=0x%x\n",
+            parkedWord, plan.ownerCtid);
+        goto release_mutex;
+    }
+    RCIOWorkerDiag(
+        "RC DUO WORKER_IO script_parked=PASS word=0x%016llx owner=0x%x\n",
+        parkedWord, plan.ownerCtid);
     status = krw_kread_bulk_session_end();
     readSessionOpen = NO;
     if (status != KRWStatusOK) {

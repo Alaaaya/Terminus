@@ -286,6 +286,9 @@ typedef struct {
     _Atomic int phase;
     _Atomic uint32_t threadPort;
     _Atomic int result;
+    _Atomic int repeatRequest;
+    _Atomic int repeatCompleted;
+    _Atomic int stop;
     mach_port_t dummyThread;
     mach_port_t exceptionPort;
 } RCDuoMutexWakeContext;
@@ -394,6 +397,25 @@ static void *RCDuoMutexWakeThread(void *rawContext) {
         atomic_store_explicit(&context->result, kr, memory_order_relaxed);
         atomic_store_explicit(&context->phase, RCDuoMutexWakeDone,
                               memory_order_release);
+        while (!atomic_load_explicit(&context->stop,
+                                     memory_order_acquire)) {
+            int requested = atomic_load_explicit(&context->repeatRequest,
+                                                 memory_order_acquire);
+            int completed = atomic_load_explicit(&context->repeatCompleted,
+                                                 memory_order_acquire);
+            if (requested != completed) {
+                kr = thread_set_exception_ports(
+                    context->dummyThread, 0, context->exceptionPort,
+                    EXCEPTION_STATE | MACH_EXCEPTION_CODES,
+                    ARM_THREAD_STATE64);
+                atomic_store_explicit(&context->result, kr,
+                                      memory_order_relaxed);
+                atomic_store_explicit(&context->repeatCompleted, requested,
+                                      memory_order_release);
+            } else {
+                usleep(2000);
+            }
+        }
     } else {
         atomic_store_explicit(&context->result, KERN_ABORTED,
                               memory_order_relaxed);
@@ -401,6 +423,37 @@ static void *RCDuoMutexWakeThread(void *rawContext) {
                               memory_order_release);
     }
     return NULL;
+}
+
+static kern_return_t RCDuoRepeatMutexWake(
+    RCDuoMutexWakeContext *context, unsigned attempt,
+    krw_log_block_t logger) {
+    if (!context ||
+        atomic_load_explicit(&context->phase, memory_order_acquire) !=
+            RCDuoMutexWakeDone) {
+        return KERN_ABORTED;
+    }
+    int requested = atomic_load_explicit(&context->repeatRequest,
+                                         memory_order_acquire) + 1;
+    atomic_store_explicit(&context->repeatRequest, requested,
+                          memory_order_release);
+    BOOL completed = NO;
+    for (unsigned tick = 0; tick < 200; ++tick) {
+        if (atomic_load_explicit(&context->repeatCompleted,
+                                 memory_order_acquire) == requested) {
+            completed = YES;
+            break;
+        }
+        usleep(5000);
+    }
+    kern_return_t kr = completed ?
+        (kern_return_t)atomic_load_explicit(&context->result,
+                                            memory_order_relaxed) :
+        KERN_ABORTED;
+    RCLog(logger,
+          @"RC DUO IO phase=helper-wake-retry attempt=%u result=0x%x dedicated=1",
+          attempt, kr);
+    return kr;
 }
 
 static BOOL RCDuoIssueMutexWake(RCDuoMutexWakeContext *context,
@@ -7028,23 +7081,22 @@ static BOOL RCSetExceptionPortWithTRODance(
         }
         unsigned waitTicks = 0;
         unsigned wakeRetries = 0;
-        for (; waitTicks < 500; ++waitTicks) {
+        for (; waitTicks < 800; ++waitTicks) {
             if (atomic_load_explicit(&gRCDuoHelperExited,
                                      memory_order_acquire)) break;
             /* The exact ownerless store can land just before the blocked
              * helper finishes enqueuing on the mutex.  A successful first
              * zero-mask call then has no waiter to wake.  Once ownerless and
              * quiesced are proved above, repeat the same ordinary kernel
-             * lock/unlock at one-second boundaries.  Never trigger the target
-             * AST until the helper's real return trampoline reports success. */
+             * lock/unlock at one-second boundaries.  The retry must run on
+             * the forged-owner dedicated thread (the turnstile inheritor),
+             * not on this controller thread.  Never trigger the target AST
+             * until the helper's real return trampoline reports success. */
             if (waitTicks != 0 && (waitTicks % 100) == 0 &&
-                wakeRetries < 3) {
+                wakeRetries < 6) {
                 ++wakeRetries;
-                kern_return_t retryKR = thread_set_exception_ports(
-                    dummyThreadMach, 0, exceptionPort, behavior, flavor);
-                RCLog(logger,
-                    @"RC DUO IO phase=helper-wake-retry attempt=%u result=0x%x",
-                    wakeRetries, retryKR);
+                kern_return_t retryKR = RCDuoRepeatMutexWake(
+                    wakeContext, wakeRetries, logger);
                 if (retryKR != KERN_SUCCESS) break;
             }
             usleep(10000);
@@ -7339,6 +7391,8 @@ cleanup:
                 usleep(10000);
             }
         }
+        atomic_store_explicit(&wakeContext->stop, 1,
+                              memory_order_release);
         wakePhase = atomic_load_explicit(&wakeContext->phase,
                                          memory_order_acquire);
         if (wakePthread &&
