@@ -11319,7 +11319,18 @@ static BOOL RCDuoPatchDylibTeamID(const uint8_t *payload, size_t payloadSize,
         for (uint32_t i = 0; i < count; ++i) {
             uint32_t type = RCDuoBE32(sig + 12 + i * 8);
             uint32_t off = RCDuoBE32(sig + 12 + i * 8 + 4);
-            if (type == 0x10000u) continue;
+            if (type == 0x10000u) {
+                if (keepCount >= 32) {
+                    if (error) *error = RCError(280,
+                        @"team-id patch: too many embedded blobs");
+                    return NO;
+                }
+                keepType[keepCount] = type;
+                keepOff[keepCount] = off;
+                keepLen[keepCount] = 8;
+                keepCount++;
+                continue;
+            }
             if (type == 0) {
                 if (keepCount >= 32) {
                     if (error) *error = RCError(280,
@@ -11347,6 +11358,16 @@ static BOOL RCDuoPatchDylibTeamID(const uint8_t *payload, size_t payloadSize,
             keepType[keepCount] = type;
             keepOff[keepCount] = off;
             keepLen[keepCount] = blen;
+            keepCount++;
+        }
+        BOOL hasWrapper = NO;
+        for (uint32_t i = 0; i < keepCount; ++i) {
+            if (keepType[i] == 0x10000u) hasWrapper = YES;
+        }
+        if (!hasWrapper && keepCount < 32) {
+            keepType[keepCount] = 0x10000u;
+            keepOff[keepCount] = 0;
+            keepLen[keepCount] = 8;
             keepCount++;
         }
         uint64_t totalLen = 12u + (uint64_t)keepCount * 8u;
@@ -11391,6 +11412,10 @@ static BOOL RCDuoPatchDylibTeamID(const uint8_t *payload, size_t payloadSize,
                 RCDuoPutBE32(ncd + 12, oldFlags | 0x2u);
                 RCDuoPutBE32(ncd + 48, cdLen);
                 memcpy(tmp + cursor + cdLen, teamID, addLen);
+            } else if (keepType[i] == 0x10000u) {
+                /* empty CSSLOT_SIGNATURESLOT blobwrapper (ad-hoc) */
+                RCDuoPutBE32(tmp + cursor, 0xfade0b01u);
+                RCDuoPutBE32(tmp + cursor + 4, 8);
             } else {
                 memcpy(tmp + cursor, sig + keepOff[i], keepLen[i]);
             }
@@ -11532,14 +11557,22 @@ static void RCDuoLogRemoteDlerror(
     char errBuf[260];
     memset(errBuf, 0, sizeof(errBuf));
     size_t toRead = (size_t)errorLength + 1;
-    if (toRead > sizeof(errBuf) - 1) toRead = sizeof(errBuf) - 1;
+    if (toRead > 256) toRead = 256;
     if (RCDuoReadTargetMemoryViaAperture(targetProc, errorString,
             errBuf, toRead, logger, NULL)) {
         errBuf[sizeof(errBuf) - 1] = 0;
         RCLog(logger, @"RC DUO INJECT dlerror=%s [%@]",
               errBuf, label);
+    } else if ((errorString & 1ULL) &&
+               RCDuoReadTargetMemoryViaAperture(targetProc,
+                   errorString & ~1ULL, errBuf, toRead, logger, NULL)) {
+        errBuf[sizeof(errBuf) - 1] = 0;
+        RCLog(logger, @"RC DUO INJECT dlerror_aligned=%s [%@]",
+              errBuf, label);
     } else {
-        RCLog(logger, @"RC DUO INJECT dlerror_read_failed %@", label);
+        RCLog(logger, @"RC DUO INJECT dlerror_read_failed ptr=0x%016llx len=%llu [%@]",
+              (unsigned long long)errorString,
+              (unsigned long long)errorLength, label);
     }
 }
 
