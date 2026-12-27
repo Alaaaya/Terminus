@@ -10573,7 +10573,7 @@ BOOL krw_duo_diag_list_processes(krw_log_block_t logger, NSError **error) {
                 RCLog(logger,
                     @"RC DIAG SELF pid=%u proc=0x%016llx comm=%s",
                     rec->pid, (unsigned long long)proc,
-                    rec->nameValid ? rec->comm : @"?");
+                    rec->nameValid ? rec->comm : "?");
             }
             ++recordCount;
             NSError *nextError = nil;
@@ -10596,7 +10596,7 @@ BOOL krw_duo_diag_list_processes(krw_log_block_t logger, NSError **error) {
         RCLog(logger,
             @"RC DIAG PROC pid=%u pid_ok=%u comm=%s name_ok=%u proc=0x%016llx ro=0x%016llx ro_ok=%u fields_ok=%u q10=0x%016llx q18=0x%016llx q20=0x%016llx q28=0x%016llx q30=0x%016llx q38=0x%016llx",
             rec->pid, rec->pidValid,
-            rec->nameValid ? rec->comm : @"?", rec->nameValid,
+            rec->nameValid ? rec->comm : "?", rec->nameValid,
             (unsigned long long)rec->proc, (unsigned long long)rec->ro,
             rec->roValid, rec->fieldsValid,
             (unsigned long long)rec->fields[0],
