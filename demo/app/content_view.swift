@@ -51,6 +51,61 @@ struct ContentView: View {
         keepAlivePlayer?.play()
     }
 
+    private static func rearmKeepAliveAudio(reason: String) {
+        guard let player = keepAlivePlayer, !player.isPlaying else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+        } catch {
+            demoLog("KEEPALIVE rearm reason=\(reason) setActive-failed \(error.localizedDescription)")
+            return
+        }
+        let ok = player.play()
+        demoLog("KEEPALIVE rearm reason=\(reason) played=\(ok)")
+    }
+
+    private static var heartbeatTimer: DispatchSourceTimer?
+    private static var audioWatchdogTimer: DispatchSourceTimer?
+    private static var runStartedAt: Date?
+
+    // Heartbeat proves the process is still executing (not suspended/killed)
+    // while the injection runs in the background; the audio watchdog keeps
+    // the background-audio session alive if TikTok interrupts our playback.
+    private static func startRunTimers() {
+        runStartedAt = Date()
+        if heartbeatTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now() + 3.0, repeating: 3.0)
+            timer.setEventHandler {
+                let elapsed = runStartedAt.map { Int(Date().timeIntervalSince($0)) } ?? -1
+                let playing = keepAlivePlayer?.isPlaying ?? false
+                demoLog("HEARTBEAT t=\(elapsed) playing=\(playing)")
+            }
+            heartbeatTimer = timer
+            timer.resume()
+        }
+        if audioWatchdogTimer == nil {
+            let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+            timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+            timer.setEventHandler {
+                DispatchQueue.main.async {
+                    guard keepAlivePlayer != nil else { return }
+                    if keepAlivePlayer?.isPlaying != true {
+                        rearmKeepAliveAudio(reason: "watchdog")
+                    }
+                }
+            }
+            audioWatchdogTimer = timer
+            timer.resume()
+        }
+    }
+
+    private static func stopRunTimers() {
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+        audioWatchdogTimer?.cancel()
+        audioWatchdogTimer = nil
+    }
+
     private var title: String {
         switch phase {
         case .idle: return "do it"
@@ -171,9 +226,30 @@ struct ContentView: View {
                     forName: AVAudioSession.interruptionNotification,
                     object: nil, queue: .main) { note in
                         let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
-                        if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                        if raw == AVAudioSession.InterruptionType.began.rawValue {
+                            Self.demoLog("AUDIO interruption began")
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+                                Self.rearmKeepAliveAudio(reason: "interruption-began")
+                            }
+                        } else if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                            Self.demoLog("AUDIO interruption ended")
                             Self.restartKeepAliveAudio(reason: "interruption-ended")
                         }
+                    })
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: UIApplication.willResignActiveNotification,
+                    object: nil, queue: .main) { _ in
+                        Self.demoLog("APP will-resign-active")
+                    })
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: UIApplication.didBecomeActiveNotification,
+                    object: nil, queue: .main) { _ in
+                        Self.demoLog("APP did-become-active")
+                    })
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: UIApplication.willEnterForegroundNotification,
+                    object: nil, queue: .main) { _ in
+                        Self.demoLog("APP will-enter-foreground")
                     })
                 Self.keepAliveObservers.append(center.addObserver(
                     forName: AVAudioSession.routeChangeNotification,
@@ -190,6 +266,7 @@ struct ContentView: View {
     }
 
     private func stopKeepAliveAudio() {
+        Self.stopRunTimers()
         Self.keepAlivePlayer?.stop()
         Self.keepAlivePlayer = nil
         for observer in Self.keepAliveObservers {
@@ -207,6 +284,7 @@ struct ContentView: View {
         // Keep Demo alive while it runs in the background after the user
         // switches to TikTok; the injection work completes there.
         startKeepAliveAudio()
+        Self.startRunTimers()
         Self.beginInjectionBackgroundTask()
         // Long exploit phases: keep the display from sleeping mid-run.
         UIApplication.shared.isIdleTimerDisabled = true
