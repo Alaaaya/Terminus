@@ -9968,6 +9968,7 @@ static BOOL RCDuoInjectDylibBody(
     uint64_t dlerrorFn = 0, strlenFn = 0;
     uint64_t scratch = 0, pathBuffer = 0, remoteBuffer = 0;
     uint64_t envResult = 0, callResult = 0, handle = 0;
+    uint64_t envLength = 0;
     uint64_t basePointer = 0, suffixAddress = 0;
     const char *envSource = "TMPDIR";
     size_t received = 0, written = 0;
@@ -10068,6 +10069,19 @@ static BOOL RCDuoInjectDylibBody(
           @"RC DUO INJECT target_env source=%s ptr=0x%016llx path_buf=0x%016llx target_pid=%d",
           envSource, basePointer, pathBuffer, targetPID);
 
+    /* Measure the selected environment value; an empty TMPDIR would make
+     * the first path start at / and be rejected by the target sandbox. */
+    if (RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, strlenFn,
+            basePointer, 0, 0, 0, &envLength, logger,
+            &operationError, @"inject-strlen-env")) {
+        RCLog(logger,
+              @"RC DUO INJECT env_length source=%s length=%llu target_pid=%d",
+              envSource, (unsigned long long)envLength, targetPID);
+    } else {
+        operationError = nil;
+    }
+
     if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, strcpyFn,
             pathBuffer, basePointer, 0, 0, &callResult, logger,
@@ -10083,10 +10097,43 @@ static BOOL RCDuoInjectDylibBody(
             &operationError, @"inject-open-dylib")) goto cleanup;
     fileFd = (int32_t)(uint32_t)callResult;
     if (fileFd < 0) {
-        operationError = RCError(217, [NSString stringWithFormat:
-            @"target open failed fd=%d path_source=%s",
-            fileFd, envSource]);
-        goto cleanup;
+        /* Fall back to HOME/tmp/... when TMPDIR is empty or unusable. */
+        RCLog(logger,
+              @"RC DUO INJECT open_retry source=%s first_fd=%d target_pid=%d",
+              envSource, fileFd, targetPID);
+        operationError = nil;
+        uint64_t homeResult = 0, homePointer = 0;
+        if (RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, getenvFn,
+                scratch + 0x00, 0, 0, 0, &homeResult, logger,
+                &operationError, @"inject-getenv-home-fallback") &&
+            (homePointer = homeResult & kDuoUserVAMask)) {
+            if (!RCDuoCallRemote(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, strcpyFn, pathBuffer, homePointer,
+                    0, 0, &callResult, logger, &operationError,
+                    @"inject-strcpy-home-fallback") ||
+                !RCDuoCallRemote(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, strcatFn, pathBuffer, scratch + 0x40,
+                    0, 0, &callResult, logger, &operationError,
+                    @"inject-strcat-home-fallback") ||
+                !RCDuoCallRemote(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, openFn, pathBuffer, 0x601, 0644, 0,
+                    &callResult, logger, &operationError,
+                    @"inject-open-dylib-home")) {
+                goto cleanup;
+            }
+            fileFd = (int32_t)(uint32_t)callResult;
+            if (fileFd >= 0) envSource = "HOME";
+        }
+        if (fileFd < 0) {
+            operationError = RCError(217, [NSString stringWithFormat:
+                @"target open failed fd=%d path_source=%s env_length=%llu",
+                fileFd, envSource, (unsigned long long)envLength]);
+            goto cleanup;
+        }
     }
     RCLog(logger,
           @"RC DUO INJECT file_open fd=%d path_source=%s target_pid=%d",
