@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import UIKit
 
@@ -17,6 +18,7 @@ struct ContentView: View {
     @State private var phase: Phase = .idle
     @State private var failureDetail = ""
     @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private static var keepAlivePlayer: AVAudioPlayer?
 
     private var title: String {
         switch phase {
@@ -86,11 +88,68 @@ struct ContentView: View {
         }
     }
 
+    private func startKeepAliveAudio() {
+        if Self.keepAlivePlayer != nil { return }
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default,
+                                    options: [.mixWithOthers])
+            try session.setActive(true)
+            let sampleRate = 44100
+            let frames = sampleRate
+            let dataSize = frames * 2
+            var wav = Data()
+            func le16(_ v: UInt16) {
+                wav.append(UInt8(v & 0xff))
+                wav.append(UInt8((v >> 8) & 0xff))
+            }
+            func le32(_ v: UInt32) {
+                le16(UInt16(v & 0xffff))
+                le16(UInt16((v >> 16) & 0xffff))
+            }
+            wav.append(contentsOf: Array("RIFF".utf8))
+            le32(UInt32(36 + dataSize))
+            wav.append(contentsOf: Array("WAVE".utf8))
+            wav.append(contentsOf: Array("fmt ".utf8))
+            le32(16)
+            le16(1)
+            le16(1)
+            le32(UInt32(sampleRate))
+            le32(UInt32(sampleRate * 2))
+            le16(2)
+            le16(16)
+            wav.append(contentsOf: Array("data".utf8))
+            le32(UInt32(dataSize))
+            for i in 0..<frames {
+                let sample: Int16 = ((i / 22050) % 2 == 0) ? 1 : -1
+                le16(UInt16(bitPattern: sample))
+            }
+            let player = try AVAudioPlayer(data: wav,
+                                           fileTypeHint: AVFileType.wav.rawValue)
+            player.numberOfLoops = -1
+            player.volume = 0.01
+            player.prepareToPlay()
+            player.play()
+            Self.keepAlivePlayer = player
+            NSLog("[Demo] keepalive audio started")
+        } catch {
+            NSLog("[Demo] keepalive audio failed: %@", error.localizedDescription)
+        }
+    }
+
+    private func stopKeepAliveAudio() {
+        Self.keepAlivePlayer?.stop()
+        Self.keepAlivePlayer = nil
+        try? AVAudioSession.sharedInstance().setActive(false,
+            options: [.notifyOthersOnDeactivation])
+    }
+
     private func run() {
         guard isEnabled else { return }
         phase = .kaslr
-        // Keep Demo alive briefly while it runs in the background after the
-        // user switches to TikTok; the injection work completes there.
+        // Keep Demo alive while it runs in the background after the user
+        // switches to TikTok; the injection work completes there.
+        startKeepAliveAudio()
         endBackgroundTask()
         backgroundTask = UIApplication.shared.beginBackgroundTask(
             withName: "TikTok injection") {
@@ -105,8 +164,10 @@ struct ContentView: View {
                     if mapped == .failed {
                         failureDetail = Self.readFailureDetail()
                         UIApplication.shared.isIdleTimerDisabled = false
+                        stopKeepAliveAudio()
                         endBackgroundTask()
                     } else if mapped == .done {
+                        stopKeepAliveAudio()
                         endBackgroundTask()
                     }
                 }
