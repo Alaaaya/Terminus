@@ -5738,7 +5738,8 @@ static BOOL RCPmapAliasExactProbe(krw_log_block_t logger,
     uint64_t entries[3] = {0};
     uint64_t entryAddresses[3] = {0};
     for (unsigned level = 0; level < 3; ++level) {
-        uint64_t index = (targetVA >> levelShifts[level]) & 0x7ff;
+        uint64_t index = (targetVA >> levelShifts[level]) &
+            (level == 0 ? UINT64_C(0x7) : UINT64_C(0x7ff));
         entryAddresses[level] = table + index * sizeof(uint64_t);
         if (!RCRead64(entryAddresses[level], &entries[level],
                       &operationError,
@@ -5999,7 +6000,8 @@ BOOL krw_duo_pmap_alias_probe(krw_log_block_t logger, NSError **error) {
     uint64_t entries[3] = {0};
     uint64_t entryAddresses[3] = {0};
     for (unsigned level = 0; level < 3; ++level) {
-        uint64_t index = (targetVA >> levelShifts[level]) & 0x7ff;
+        uint64_t index = (targetVA >> levelShifts[level]) &
+            (level == 0 ? UINT64_C(0x7) : UINT64_C(0x7ff));
         entryAddresses[level] = table + index * sizeof(uint64_t);
         if (!RCRead64(entryAddresses[level], &entries[level],
                       &operationError,
@@ -10148,7 +10150,11 @@ static BOOL RCDuoWalkPmapVA(
     if (ok) {
         const unsigned shifts[3] = {36, 25, 14};
         for (unsigned level = 0; level < 3 && ok; ++level) {
-            uint64_t index = (va >> shifts[level]) & 0x7ff;
+            /* 39-bit VA / 16K pages: L0 index is only 3 bits (8 entries);
+             * masking it with 0x7ff read past the root table for kernel
+             * VAs (index 0x7fe) and always saw an empty entry. */
+            uint64_t index = (va >> shifts[level]) &
+                (level == 0 ? UINT64_C(0x7) : UINT64_C(0x7ff));
             failLevel = level;
             failIndex = index;
             tableHistory = tableVA;
