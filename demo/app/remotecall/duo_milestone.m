@@ -11645,9 +11645,8 @@ static BOOL RCDuoInjectDylibBodyLocal(
     krw_log_block_t logger, NSError **error) {
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     NSError *operationError = nil, *sessionError = nil;
-    NSError *swapSessionError = nil, *textvpRestoreError = nil,
-        *textoffRestoreError = nil, *cleanupTextvpError = nil,
-        *cleanupTextoffError = nil;
+    NSError *teamSessionError = nil, *teamRestoreError = nil,
+        *teamScanError = nil, *teamCleanupError = nil;
     BOOL success = NO, csflagsPatched = NO, readOK = NO, sessionEnded = NO;
     uint64_t ro = 0, rawRo = 0, originalQword = 0, readbackQword = 0;
     uint64_t csflagsPA = 0, csflagsAlias = 0;
@@ -11663,9 +11662,11 @@ static BOOL RCDuoInjectDylibBodyLocal(
     uint8_t *patchedPayload = NULL;
     const uint8_t *stagePayload = payload;
     size_t stagePayloadSize = payloadSize;
-    uint64_t selfProc = 0, selfRawTextvp = 0, selfRawTextoff = 0;
-    uint64_t targetRawTextvp = 0, targetRawTextoff = 0;
-    BOOL textvpSwapped = NO, textoffSwapped = NO;
+    BOOL teamPatched = NO;
+    uint64_t teamPatchAddr[4] = {0};
+    uint64_t teamPatchOrig[4] = {0};
+    uint64_t teamPatchNew[4] = {0};
+    int teamPatchCount = 0;
     uint8_t table[0x20];
     memset(table, 0, sizeof(table));
 
@@ -11841,89 +11842,188 @@ static BOOL RCDuoInjectDylibBodyLocal(
     RCLog(logger,
           @"RC DUO INJECT csflags_skip=1 reason=ro-zone team=%@",
           [NSString stringWithUTF8String:teamID] ?: @"<bad>");
-    /* Temporarily point TikTok's proc->p_textvp at Demo's own executable
-     * vnode.  The embedded dylib is signed with the same identity/team as
-     * Demo's executable (unmodified CMS), so AMFI's library-validation check
-     * compares equal Team IDs/categories and dyld's own csops(TEAMID) sees
-     * the same team.  p_textvp is a process-independent-data PAC pointer
-     * with a type discriminator, so copying the raw signed qword is valid. */
+    /* Temporarily rewrite TikTok's cached CodeDirectory Team ID string in
+     * the (writable kalloc-backed) cs_blob memory to match the dylib's
+     * original signing team.  This leaves the dylib and its CMS untouched and
+     * leaves the read-only proc_ro/cs_blob structs alone; only the team string
+     * bytes inside csb_mem_kaddr change. */
     if (!RCReadSessionBegin(&operationError,
-                            @"textvp swap read")) goto cleanup;
-    gRCProcFindLogger = logger;
-    BOOL swapReadOK = RCResolveProcByPID(getpid(), krw_info().kernelSlide,
-                                         &selfProc, &operationError) &&
-        RCRead64(selfProc + 0x538, &selfRawTextvp, &operationError,
-                 @"self p_textvp") &&
-        RCRead64(selfProc + 0x540, &selfRawTextoff, &operationError,
-                 @"self p_textoff") &&
-        RCRead64(targetProc + 0x538, &targetRawTextvp, &operationError,
-                 @"target p_textvp") &&
-        RCRead64(targetProc + 0x540, &targetRawTextoff, &operationError,
-                 @"target p_textoff");
-    swapSessionError = nil;
-    BOOL swapEnded = RCReadSessionEnd(&swapSessionError,
-                                      @"textvp swap read");
-    if (!swapEnded && swapReadOK) {
-        operationError = swapSessionError;
-        swapReadOK = NO;
+                            @"team patch read")) goto cleanup;
+    uint64_t rawTextvp = 0, rawUbcInfo = 0, rawCsBlobs = 0;
+    uint64_t vnodeAddr = 0, ubcAddr = 0, csBlobAddr = 0, cdAddr = 0;
+    uint8_t csBlobBytes[0x100];
+    memset(csBlobBytes, 0, sizeof(csBlobBytes));
+    BOOL teamReadOK = RCRead64(targetProc + 0x538, &rawTextvp,
+            &operationError, @"team patch p_textvp");
+    if (teamReadOK) {
+        vnodeAddr = RCPointerForAccess(rawTextvp);
+        if (!RCIsKernelPointer(vnodeAddr)) teamReadOK = NO;
     }
-    if (!swapReadOK) goto cleanup;
-    uint64_t selfCanonical = RCPointerForAccess(selfRawTextvp);
-    uint64_t targetCanonical = RCPointerForAccess(targetRawTextvp);
-    RCLog(logger,
-          @"RC DUO INJECT textvp self_proc=0x%016llx self=0x%016llx(canon=0x%016llx)/0x%016llx target=0x%016llx(canon=0x%016llx)/0x%016llx",
-          (unsigned long long)selfProc, (unsigned long long)selfRawTextvp,
-          (unsigned long long)selfCanonical,
-          (unsigned long long)selfRawTextoff,
-          (unsigned long long)targetRawTextvp,
-          (unsigned long long)targetCanonical,
-          (unsigned long long)targetRawTextoff);
-    if (!selfRawTextvp || !RCIsKernelPointer(selfCanonical) ||
-        !targetRawTextvp || !RCIsKernelPointer(targetCanonical)) {
-        operationError = RCError(283,
-            @"proc p_textvp offset/values did not validate");
+    if (teamReadOK) {
+        teamReadOK = RCRead64(vnodeAddr + 0x78, &rawUbcInfo,
+                              &operationError, @"team patch vnode ubc");
+    }
+    if (teamReadOK) {
+        ubcAddr = RCPointerForAccess(rawUbcInfo);
+        if (!RCIsKernelPointer(ubcAddr)) teamReadOK = NO;
+    }
+    if (teamReadOK) {
+        teamReadOK = RCRead64(ubcAddr + 0x50, &rawCsBlobs,
+                              &operationError, @"team patch ubc cs_blobs");
+    }
+    if (teamReadOK) {
+        csBlobAddr = RCPointerForAccess(rawCsBlobs);
+        if (!RCIsKernelPointer(csBlobAddr)) teamReadOK = NO;
+    }
+    if (teamReadOK) {
+        teamReadOK = RCRead(csBlobAddr, csBlobBytes, sizeof(csBlobBytes),
+                            &operationError, @"team patch cs_blob scan");
+    }
+    /* Locate the CodeDirectory pointer inside struct cs_blob by looking for
+     * the CSMAGIC_CODEDIRECTORY header at each pointer-sized slot. */
+    for (uint32_t off = 0; teamReadOK && off + 8 <= sizeof(csBlobBytes) &&
+         !cdAddr; off += 8) {
+        uint64_t rawCandidate = 0;
+        memcpy(&rawCandidate, csBlobBytes + off, 8);
+        uint64_t candidate = RCPointerForAccess(rawCandidate);
+        if (!RCIsKernelPointer(candidate)) continue;
+        uint8_t magic[4] = {0};
+        teamScanError = nil;
+        if (RCRead(candidate, magic, sizeof(magic), &teamScanError,
+                   @"team patch cd magic") &&
+            RCDuoBE32(magic) == 0xfade0c02u) {
+            cdAddr = candidate;
+        }
+    }
+    if (teamReadOK && !cdAddr) teamReadOK = NO;
+    uint32_t cdLen = 0, cdVersion = 0, teamOff = 0;
+    uint8_t cdHdr[0x40];
+    memset(cdHdr, 0, sizeof(cdHdr));
+    uint8_t teamBytes[64];
+    memset(teamBytes, 0, sizeof(teamBytes));
+    uint64_t teamAddr = 0;
+    size_t targetTeamLen = strlen(teamID);
+    if (teamReadOK) {
+        teamReadOK = RCRead(cdAddr, cdHdr, sizeof(cdHdr),
+                            &operationError, @"team patch cd header");
+        if (teamReadOK) {
+            if (RCDuoBE32(cdHdr) != 0xfade0c02u) teamReadOK = NO;
+            cdLen = RCDuoBE32(cdHdr + 4);
+            cdVersion = RCDuoBE32(cdHdr + 8);
+            if (cdVersion >= 0x20200u && cdLen >= 52) {
+                teamOff = RCDuoBE32(cdHdr + 48);
+            }
+            if (!teamOff || teamOff >= cdLen) teamReadOK = NO;
+        }
+    }
+    size_t teamCopy = 0;
+    if (teamReadOK) {
+        teamCopy = cdLen - teamOff;
+        if (teamCopy > sizeof(teamBytes)) teamCopy = sizeof(teamBytes);
+        teamReadOK = RCRead(cdAddr + teamOff, teamBytes, teamCopy,
+                            &operationError, @"team patch cd team string");
+    }
+    if (teamReadOK) {
+        size_t gotLen = strnlen((const char *)teamBytes, teamCopy);
+        if (gotLen != targetTeamLen ||
+            memcmp(teamBytes, teamID, targetTeamLen) != 0) {
+            RCLog(logger,
+                  @"RC DUO INJECT team_patch mismatch target_team=%@ kernel_cd=%@ len=%zu",
+                  [NSString stringWithUTF8String:teamID] ?: @"<bad>",
+                  [NSString stringWithUTF8String:(const char *)teamBytes] ?: @"<bad>",
+                  gotLen);
+            teamReadOK = NO;
+        }
+    }
+    size_t newTeamLen = strlen(sourceTeamID);
+    if (teamReadOK && (!sourceTeamID[0] || newTeamLen == 0 ||
+        (uint64_t)teamOff + newTeamLen + 1 > cdLen)) {
+        teamReadOK = NO;
+        if (!operationError) operationError = RCError(284,
+            @"source team id did not fit in target CodeDirectory");
+    }
+    if (teamReadOK) {
+        teamAddr = cdAddr + teamOff;
+        uint64_t startAddr = teamAddr & ~7ULL;
+        uint64_t endAddr = teamAddr + newTeamLen + 1;
+        teamPatchCount = (int)((endAddr - startAddr + 7) / 8);
+        if (teamPatchCount <= 0 || teamPatchCount > 4) {
+            teamReadOK = NO;
+        } else {
+            for (int i = 0; i < teamPatchCount; ++i) {
+                uint64_t addr = startAddr + (uint64_t)i * 8;
+                uint64_t origWord = 0;
+                if (!RCRead64(addr, &origWord, &operationError,
+                              @"team patch word read")) {
+                    teamReadOK = NO;
+                    break;
+                }
+                teamPatchAddr[i] = addr;
+                teamPatchOrig[i] = origWord;
+                uint8_t bytes[8];
+                memcpy(bytes, &origWord, 8);
+                for (unsigned b = 0; b < 8; ++b) {
+                    uint64_t pos = addr + b;
+                    if (pos < teamAddr || pos >= endAddr) continue;
+                    size_t idx = (size_t)(pos - teamAddr);
+                    bytes[b] = idx < newTeamLen ?
+                        (uint8_t)sourceTeamID[idx] : 0;
+                }
+                memcpy(&teamPatchNew[i], bytes, 8);
+            }
+        }
+    }
+    teamSessionError = nil;
+    BOOL teamSessionEnded = RCReadSessionEnd(&teamSessionError,
+                                             @"team patch read");
+    if (teamReadOK && !teamSessionEnded) {
+        operationError = teamSessionError;
+        teamReadOK = NO;
+    }
+    if (!teamReadOK) {
+        if (!operationError) operationError = RCError(284,
+            @"could not locate/verify target cached Team ID");
+        RCLog(logger, @"RC DUO INJECT team_patch=FAIL error=%@",
+              operationError.localizedDescription ?: @"unknown");
         goto cleanup;
     }
-    if (selfRawTextoff != targetRawTextoff) {
-        if (!RCWrite64(targetProc + 0x540, selfRawTextoff, &operationError,
-                       @"textvp swap textoff")) goto cleanup;
-        textoffSwapped = YES;
-    }
-    if (selfRawTextvp != targetRawTextvp) {
-        if (!RCWrite64(targetProc + 0x538, selfRawTextvp, &operationError,
-                       @"textvp swap")) goto cleanup;
-        textvpSwapped = YES;
-    }
     RCLog(logger,
-          @"RC DUO INJECT textvp_swap=1 source_team=%@ target_team=%@",
+          @"RC DUO INJECT team_patch site vnode=0x%016llx ubc=0x%016llx cs_blob=0x%016llx cd=0x%016llx team_addr=0x%016llx cd_len=%u cd_ver=0x%x team_off=%u old=%@ new=%@ words=%d",
+          (unsigned long long)vnodeAddr, (unsigned long long)ubcAddr,
+          (unsigned long long)csBlobAddr, (unsigned long long)cdAddr,
+          (unsigned long long)teamAddr, cdLen, cdVersion, teamOff,
+          [NSString stringWithUTF8String:teamID] ?: @"<bad>",
           [NSString stringWithUTF8String:sourceTeamID] ?: @"<none>",
-          [NSString stringWithUTF8String:teamID] ?: @"<bad>");
+          teamPatchCount);
+    teamPatched = YES;
+    for (int i = 0; i < teamPatchCount; ++i) {
+        if (!RCWrite64(teamPatchAddr[i], teamPatchNew[i], &operationError,
+                       @"team patch write")) goto cleanup;
+    }
+    RCLog(logger, @"RC DUO INJECT team_patched=1 target_team=%@ dylib_team=%@",
+          [NSString stringWithUTF8String:sourceTeamID] ?: @"<none>",
+          [NSString stringWithUTF8String:sourceTeamID] ?: @"<none>");
     BOOL dlopenCallOK = RCDuoCallRemote(signer, targetThread,
             targetOriginalOptions, exceptionPort, pending, pendingActive,
             dlopenFn, pathBuffer, 2, 0, 0, &handle, logger,
             &operationError, @"local-dlopen");
-    /* Restore TikTok's executable vnode immediately after dlopen. */
-    if (textvpSwapped) {
-        textvpRestoreError = nil;
-        if (!RCWrite64(targetProc + 0x538, targetRawTextvp,
-                       &textvpRestoreError, @"textvp restore")) {
-            RCLog(logger, @"RC DUO INJECT textvp_restore=FAIL error=%@",
-                  textvpRestoreError.localizedDescription ?: @"unknown");
-            if (!operationError) operationError = textvpRestoreError;
-        } else {
-            textvpSwapped = NO;
-            RCLog(logger, @"RC DUO INJECT textvp_restored=1");
+    if (teamPatched) {
+        teamRestoreError = nil;
+        BOOL restored = YES;
+        for (int i = 0; i < teamPatchCount; ++i) {
+            if (!RCWrite64(teamPatchAddr[i], teamPatchOrig[i],
+                           &teamRestoreError, @"team patch restore")) {
+                restored = NO;
+                break;
+            }
         }
-    }
-    if (textoffSwapped) {
-        textoffRestoreError = nil;
-        if (!RCWrite64(targetProc + 0x540, targetRawTextoff,
-                       &textoffRestoreError, @"textoff restore")) {
-            RCLog(logger, @"RC DUO INJECT textoff_restore=FAIL error=%@",
-                  textoffRestoreError.localizedDescription ?: @"unknown");
-            if (!operationError) operationError = textoffRestoreError;
+        if (restored) {
+            teamPatched = NO;
+            RCLog(logger, @"RC DUO INJECT team_restored=1");
         } else {
-            textoffSwapped = NO;
+            RCLog(logger, @"RC DUO INJECT team_restore=FAIL error=%@",
+                  teamRestoreError.localizedDescription ?: @"unknown");
+            if (!operationError) operationError = teamRestoreError;
         }
     }
     if (!dlopenCallOK) goto cleanup;
@@ -11941,22 +12041,22 @@ static BOOL RCDuoInjectDylibBodyLocal(
           handle, targetPID, pathBuf);
     success = YES;
 cleanup:
-    if (textvpSwapped) {
-        cleanupTextvpError = nil;
-        if (RCWrite64(targetProc + 0x538, targetRawTextvp,
-                      &cleanupTextvpError, @"cleanup textvp restore")) {
-            textvpSwapped = NO;
-            RCLog(logger, @"RC DUO INJECT cleanup_textvp_restored=1");
-        } else {
-            RCLog(logger, @"RC DUO INJECT cleanup_textvp_restore_failed=1");
-            if (!operationError) operationError = cleanupTextvpError;
+    if (teamPatched) {
+        teamCleanupError = nil;
+        BOOL restored = YES;
+        for (int i = 0; i < teamPatchCount; ++i) {
+            if (!RCWrite64(teamPatchAddr[i], teamPatchOrig[i],
+                           &teamCleanupError, @"cleanup team restore")) {
+                restored = NO;
+                break;
+            }
         }
-    }
-    if (textoffSwapped) {
-        cleanupTextoffError = nil;
-        if (RCWrite64(targetProc + 0x540, targetRawTextoff,
-                      &cleanupTextoffError, @"cleanup textoff restore")) {
-            textoffSwapped = NO;
+        if (restored) {
+            teamPatched = NO;
+            RCLog(logger, @"RC DUO INJECT cleanup_team_restored=1");
+        } else {
+            RCLog(logger, @"RC DUO INJECT cleanup_team_restore_failed=1");
+            if (!operationError) operationError = teamCleanupError;
         }
     }
     if (csflagsPatched) {
