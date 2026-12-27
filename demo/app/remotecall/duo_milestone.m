@@ -10892,10 +10892,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     RCLog(logger, @"RC DUO INJECT ast=0x%x code=0x%016llx state=issued",
           RCASTGuard, guardCode);
 
-    NSString *guardWaitLabel = [NSString stringWithFormat:
-        @"%s EXC_GUARD", targetNameBuffer];
     if (!RCWaitException(exceptionPort, &firstException, 45000,
-                         &operationError, guardWaitLabel)) {
+                         &operationError, @"target EXC_GUARD")) {
         goto cleanup;
     }
     firstExceptionReceived = YES;
