@@ -1428,7 +1428,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     }
     if (!haveSlide) {
         NSArray<NSString *> *arguments = NSProcessInfo.processInfo.arguments;
-        unsigned timeoutSeconds = 60;
+        // A cold freed-page scan on a fresh boot can take well over a minute
+        // on supported targets before the leading vote is unambiguous.  Keep
+        // enough budget for that case; --kaslr-timeout can still override it.
+        unsigned timeoutSeconds = 240;
         uint64_t parsedTimeout = 0;
         NSString *timeoutText = ArgumentValue(arguments, @"--kaslr-timeout=");
         if (ParseUInt64(timeoutText, &parsedTimeout) && parsedTimeout > 0) {

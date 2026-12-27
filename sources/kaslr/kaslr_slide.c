@@ -942,7 +942,7 @@ KSLideStatus kslide_resolve(const char *kernelcachePath,
 		return KSLideStatusError;
 	}
 	if (timeoutSeconds == 0)
-		timeoutSeconds = 60;
+		timeoutSeconds = 240;
 	if (timeoutSeconds > 600)
 		timeoutSeconds = 600;
 	if (setenv("KSLIDE_KC", kernelcachePath, 1) != 0) {
