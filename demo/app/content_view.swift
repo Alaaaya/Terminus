@@ -19,6 +19,29 @@ struct ContentView: View {
     @State private var failureDetail = ""
     @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private static var keepAlivePlayer: AVAudioPlayer?
+    private static var keepAliveObservers: [NSObjectProtocol] = []
+
+    private static func demoLog(_ text: String) {
+        guard let docs = FileManager.default.urls(for: .documentDirectory,
+                                                  in: .userDomainMask).first else { return }
+        let path = docs.appendingPathComponent("Demo.log")
+        if !FileManager.default.fileExists(atPath: path.path) {
+            FileManager.default.createFile(atPath: path.path, contents: nil)
+        }
+        guard let handle = try? FileHandle(forWritingTo: path) else { return }
+        handle.seekToEndOfFile()
+        if let data = (text + "\n").data(using: .utf8) {
+            handle.write(data)
+            try? handle.synchronize()
+        }
+        try? handle.close()
+    }
+
+    private static func restartKeepAliveAudio(reason: String) {
+        demoLog("KEEPALIVE restart reason=\(reason)")
+        try? AVAudioSession.sharedInstance().setActive(true)
+        keepAlivePlayer?.play()
+    }
 
     private var title: String {
         switch phase {
@@ -89,7 +112,11 @@ struct ContentView: View {
     }
 
     private func startKeepAliveAudio() {
-        if Self.keepAlivePlayer != nil { return }
+        Self.demoLog("KEEPALIVE start begin")
+        if Self.keepAlivePlayer != nil {
+            Self.restartKeepAliveAudio(reason: "already-present")
+            return
+        }
         do {
             let session = AVAudioSession.sharedInstance()
             try session.setCategory(.playback, mode: .default,
@@ -121,18 +148,42 @@ struct ContentView: View {
             wav.append(contentsOf: Array("data".utf8))
             le32(UInt32(dataSize))
             for i in 0..<frames {
-                let sample: Int16 = ((i / 22050) % 2 == 0) ? 1 : -1
+                let phase = Double(i) * 2.0 * Double.pi * 440.0 / Double(sampleRate)
+                let sample = Int16(20.0 * sin(phase))
                 le16(UInt16(bitPattern: sample))
             }
             let player = try AVAudioPlayer(data: wav,
                                            fileTypeHint: AVFileType.wav.rawValue)
             player.numberOfLoops = -1
-            player.volume = 0.01
+            player.volume = 0.05
             player.prepareToPlay()
-            player.play()
+            let played = player.play()
             Self.keepAlivePlayer = player
-            NSLog("[Demo] keepalive audio started")
+            if Self.keepAliveObservers.isEmpty {
+                let center = NotificationCenter.default
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: UIApplication.didEnterBackgroundNotification,
+                    object: nil, queue: .main) { _ in
+                        Self.restartKeepAliveAudio(reason: "didEnterBackground")
+                    })
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: AVAudioSession.interruptionNotification,
+                    object: nil, queue: .main) { note in
+                        let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt ?? 0
+                        if raw == AVAudioSession.InterruptionType.ended.rawValue {
+                            Self.restartKeepAliveAudio(reason: "interruption-ended")
+                        }
+                    })
+                Self.keepAliveObservers.append(center.addObserver(
+                    forName: AVAudioSession.routeChangeNotification,
+                    object: nil, queue: .main) { _ in
+                        Self.restartKeepAliveAudio(reason: "route-change")
+                    })
+            }
+            Self.demoLog("KEEPALIVE started played=\(played) volume=\(player.volume) duration=\(player.duration)")
+            NSLog("[Demo] keepalive audio started played=%d", played)
         } catch {
+            Self.demoLog("KEEPALIVE failed error=\(error.localizedDescription)")
             NSLog("[Demo] keepalive audio failed: %@", error.localizedDescription)
         }
     }
@@ -140,8 +191,13 @@ struct ContentView: View {
     private func stopKeepAliveAudio() {
         Self.keepAlivePlayer?.stop()
         Self.keepAlivePlayer = nil
+        for observer in Self.keepAliveObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        Self.keepAliveObservers.removeAll()
         try? AVAudioSession.sharedInstance().setActive(false,
             options: [.notifyOthersOnDeactivation])
+        Self.demoLog("KEEPALIVE stopped")
     }
 
     private func run() {
