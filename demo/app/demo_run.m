@@ -35,6 +35,14 @@ void DemoLogLine(NSString *line)
         bytes += written;
         remaining -= (size_t)written;
     }
+    /* Keep the few lines that pinpoint an injection-stage crash on disk:
+     * a kernel panic reboots before the page cache is written back. */
+    if ([line containsString:@"RC DUO INJECT"] ||
+        [line containsString:@"Duo FINAL"] ||
+        [line containsString:@"RC DUO WALK"] ||
+        [line containsString:@"RC DUO APERTURE"]) {
+        fsync(fd);
+    }
     /* No fsync per line: with HEARTBEAT every 3s this is a few hundred
      * lines; the page cache survives a process kill and per-line fsync was
      * burning CPU time in the background window. */
