@@ -11923,21 +11923,22 @@ static BOOL RCDuoInjectDylibBodyLocal(
         amfiReadOK = NO;
     }
     /* Resolve Demo's pmap and the kernel aperture alias of fakeOpsPage. */
-    uint64_t selfProc = 0, rawRo = 0, rawTask = 0, rawMap = 0, rawPmap = 0;
+    uint64_t selfProc = 0, amfiRawRo = 0, amfiRawTask = 0;
+    uint64_t amfiRawMap = 0, amfiRawPmap = 0;
     uint64_t selfPmap = 0, fakePa = 0, fakeAlias = 0;
     if (amfiReadOK) {
         gRCProcFindLogger = logger;
         amfiReadOK = RCResolveProcByPID(getpid(), amfiSlide,
                                         &selfProc, &operationError) &&
-            RCRead64(selfProc + 0x18, &rawRo, &operationError,
+            RCRead64(selfProc + 0x18, &amfiRawRo, &operationError,
                      @"amfi self proc_ro") &&
-            RCRead64(RCPointerForAccess(rawRo) + 0x8, &rawTask,
+            RCRead64(RCPointerForAccess(amfiRawRo) + 0x8, &amfiRawTask,
                      &operationError, @"amfi self pr_task") &&
-            RCRead64(RCPointerForAccess(rawTask) + 0x28, &rawMap,
+            RCRead64(RCPointerForAccess(amfiRawTask) + 0x28, &amfiRawMap,
                      &operationError, @"amfi self task map") &&
-            RCRead64(RCPointerForAccess(rawMap) + 0x58, &rawPmap,
+            RCRead64(RCPointerForAccess(amfiRawMap) + 0x58, &amfiRawPmap,
                      &operationError, @"amfi self vm_map pmap");
-        selfPmap = amfiReadOK ? RCPointerForAccess(rawPmap) : 0;
+        selfPmap = amfiReadOK ? RCPointerForAccess(amfiRawPmap) : 0;
         if (amfiReadOK && !RCIsKernelPointer(selfPmap)) amfiReadOK = NO;
         if (amfiReadOK) {
             amfiReadOK = RCDuoWalkPmapVA(selfPmap,
