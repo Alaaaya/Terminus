@@ -10391,8 +10391,8 @@ static BOOL RCDuoInjectDylibBody(
                 (homePointer = homeResult & kDuoUserVAMask)) {
                 const uint64_t suffixes[2] = { scratch + 0x50,
                                                scratch + 0x90 };
-                const char *labels[2] = { @"inject-open-home-alt",
-                                          @"inject-open-home-docs" };
+                NSString *labels[2] = { @"inject-open-home-alt",
+                                        @"inject-open-home-docs" };
                 for (unsigned which = 0; which < 2 && fileFd < 0;
                      ++which) {
                     if (RCDuoCallRemote(signer, targetThread,
