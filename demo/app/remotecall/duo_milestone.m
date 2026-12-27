@@ -10286,6 +10286,7 @@ BOOL krw_duo_escape_sandbox(krw_log_block_t logger, NSError **error) {
     }
     const KRWDuoRemoteCallOffsets *o = &kKRWDuoRemoteCallOffsetsCurrent;
     NSError *operationError = nil;
+    NSError *endError = nil;
     BOOL sessionOpen = NO, success = NO;
     uint64_t selfProc = 0, procRO = 0, ucred = 0, label = 0;
     uint64_t sandbox = 0, extSet = 0, hdr = 0, prev = 0;
@@ -10428,7 +10429,6 @@ BOOL krw_duo_escape_sandbox(krw_log_block_t logger, NSError **error) {
                    @"sbx ext path length")) {
         goto done;
     }
-    NSError *endError = nil;
     if (!RCReadSessionEnd(&endError, @"sbx escape")) {
         sessionOpen = NO;
         operationError = endError;
@@ -10454,7 +10454,6 @@ BOOL krw_duo_escape_sandbox(krw_log_block_t logger, NSError **error) {
     success = YES;
 done:
     if (sessionOpen) {
-        NSError *endError = nil;
         if (!RCReadSessionEnd(&endError, @"sbx escape cleanup") &&
             !operationError) {
             operationError = endError;
