@@ -12310,6 +12310,28 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                 @"pthread_mach_thread_np returned invalid port=0x%llx",
                 (unsigned long long)synthPortVal]);
         }
+        /* We already have the suspended synthetic thread port name.  Return
+         * the original thread to its normal target loop now so the target
+         * stays responsive while the slow synthetic-thread resolution and
+         * TRO dance run.  We re-trap the original briefly later for the
+         * single thread_resume(synthPort) dispatch. */
+        if (synthOK) {
+            if (!RCPrepareCrossProcessExceptionReply(
+                    targetThread, targetOriginalOptions,
+                    @"synth-park-orig", logger, &operationError) ||
+                !RCReplyException(&returnException, &firstException.state,
+                                  &operationError,
+                                  @"synthetic early original restore")) {
+                synthOK = NO;
+            } else {
+                returnExceptionReplied = YES;
+                returnExceptionReceived = NO;
+                pendingActive = NO;
+                RCLog(logger,
+                      @"RC DUO SYNTH original_running_early=1 thread=0x%016llx",
+                      (unsigned long long)targetThread);
+            }
+        }
         if (synthOK && !RCDuoResolveSyntheticThread(
                 targetTask, (mach_port_t)synthPortVal,
                 &synthThread, &synthTro, &synthCtid, &synthOptions,
@@ -12369,6 +12391,72 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                 synthOK = NO;
             }
         }
+        /* Synthetic thread now has its exception action installed and its
+         * guard AST armed, while the original thread has been running the
+         * target normally.  Re-arm the original thread's short guard to pull
+         * it back into our exception port only for the thread_resume dispatch. */
+        if (synthOK) {
+            BOOL retrapFieldsOK = NO;
+            for (unsigned attempt = 0; attempt < 3 && !retrapFieldsOK;
+                 ++attempt) {
+                uint64_t ai = 0, ac = 0;
+                if (!RCWriteMonotonicMax64(machInfoAddress, machInfo,
+                                           &operationError,
+                                           @"synth retrap original mach info") ||
+                    !RCWriteMonotonicMax64(codeAddress, guardCode,
+                                           &operationError,
+                                           @"synth retrap original guard code")) {
+                    synthOK = NO;
+                    break;
+                }
+                guardFieldsPatched = YES;
+                if (!RCRead64(machInfoAddress, &ai, &operationError,
+                              @"synth retrap original info readback") ||
+                    !RCRead64(codeAddress, &ac, &operationError,
+                              @"synth retrap original code readback")) {
+                    synthOK = NO;
+                    break;
+                }
+                retrapFieldsOK = (ai == machInfo && ac == guardCode);
+                if (!retrapFieldsOK) usleep(20000);
+            }
+            if (synthOK && !retrapFieldsOK) {
+                synthOK = NO;
+                operationError = RCError(175,
+                    @"synthetic switch could not re-arm original guard fields");
+            }
+        }
+        if (synthOK) {
+            if (!RCWriteMonotonicMax64(astWordAddress, astWord,
+                                       &operationError,
+                                       @"synth retrap original AST_GUARD")) {
+                synthOK = NO;
+            } else {
+                RCDuoExceptionMessage retrap = {0};
+                if (!RCWaitException(exceptionPort, &retrap, 30000,
+                                     &operationError,
+                                     @"original thread re-trap") ||
+                    !RCExceptionIsInjectedGuard(&retrap, guardCode)) {
+                    if (!operationError) {
+                        operationError = RCError(176,
+                            @"original thread re-trap was not the injected guard");
+                    }
+                    synthOK = NO;
+                } else {
+                    returnException = retrap;
+                    returnExceptionReceived = YES;
+                    returnExceptionReplied = NO;
+                    pendingActive = YES;
+                    firstException.state = retrap.state;
+                    phaseOriginalState = retrap.state;
+                    RCLog(logger,
+                          @"RC DUO SYNTH retrapped=1 thread=0x%016llx pc=0x%016llx flags=0x%x",
+                          (unsigned long long)targetThread,
+                          (unsigned long long)retrap.state.pc,
+                          retrap.state.flags);
+                }
+            }
+        }
         RCDuoExceptionMessage synthExc = {0}, origReturnExc = {0};
         if (synthOK && !RCDuoResumeSyntheticAndCollect(
                 targetThread, targetOriginalOptions, exceptionPort,
@@ -12381,14 +12469,6 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
             returnExceptionReceived = YES;
             returnExceptionReplied = NO;
             synthOK = NO;
-        }
-        if (synthOK) {
-            if (!RCDuoWorkerIOTRORestore(gRCDuoWorkerIO,
-                                         &operationError)) {
-                synthOK = NO;
-            } else {
-                postWakeRestored = YES;
-            }
         }
         if (synthOK) {
             if (!(synthExc.state.flags & RCArmThreadState64NoPtrauth) ||
@@ -12404,6 +12484,10 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                 synthOK = NO;
             }
         }
+        /* Restore the original thread to the target immediately after its
+         * one-shot sentinel trap; it stays parked only for the short state
+         * reply.  Synthetic-thread guard cleanup can run while the target
+         * runs normally again. */
         if (synthOK) {
             if (!RCPrepareCrossProcessExceptionReply(
                     targetThread, targetOriginalOptions,
@@ -12413,10 +12497,28 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                                   @"original thread restore")) {
                 synthOK = NO;
             } else {
+                returnExceptionReplied = YES;
+                pendingActive = NO;
                 RCLog(logger,
                       @"RC DUO SYNTH original_restored=1 thread=0x%016llx synth=0x%016llx",
                       (unsigned long long)targetThread,
                       (unsigned long long)synthThread);
+            }
+        }
+        if (synthOK) {
+            if (RCWrite64(machInfoAddress, originalMachInfo, NULL,
+                          @"synth original mach info restore") &&
+                RCWrite64(codeAddress, originalCode, NULL,
+                          @"synth original guard code restore")) {
+                guardFieldsPatched = NO;
+            }
+        }
+        if (synthOK) {
+            if (!RCDuoWorkerIOTRORestore(gRCDuoWorkerIO,
+                                         &operationError)) {
+                synthOK = NO;
+            } else {
+                postWakeRestored = YES;
             }
         }
         if (synthOK) {
