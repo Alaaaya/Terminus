@@ -9,6 +9,7 @@
 #import <stdio.h>
 #import <mach/arm/thread_status.h>
 #import <mach/mach.h>
+#import <mach/mach_time.h>
 #import <mach/mach_port.h>
 #import <mach/task_info.h>
 #import <mach-o/dyld.h>
@@ -21,6 +22,7 @@
 #import <signal.h>
 #import <sys/proc.h>
 #import <sys/socket.h>
+#import <sys/stat.h>
 #import <sys/sysctl.h>
 #import <sys/time.h>
 #import <sys/ucontext.h>
@@ -30,6 +32,11 @@
 /* Deprecated from the public SDK, but still exported by libSystem on the
  * exact target and used here only by the app-owned transition proof. */
 extern int getcontext(ucontext_t *);
+
+/* libsystem_sandbox: issue/consume a real extension token for a path. */
+extern char *sandbox_extension_issue_file(const char *extension_class,
+                                          const char *path, uint32_t flags);
+extern int64_t sandbox_extension_consume(const char *extension_token);
 
 /* Present in libSystem on iOS, but intentionally omitted from the public SDK. */
 extern kern_return_t mach_vm_allocate(vm_map_t, mach_vm_address_t *,
@@ -11257,16 +11264,71 @@ static BOOL RCDuoInjectDylibBodyLocal(
             envLength2, (unsigned long long)envLength, envBuf]);
         goto cleanup;
     }
+    /* Unique per-run name: a stale file with the old fixed name (possibly
+     * owned by another uid or mode 0400) makes O_CREAT|O_TRUNC fail with
+     * EACCES even inside the writable container. */
+    char stageName[64] = {0};
+    snprintf(stageName, sizeof(stageName), "mirsa_le_%d_%llu.dylib",
+             (int)targetPID,
+             (unsigned long long)(mach_absolute_time() & 0xffffffULL));
     snprintf(pathBuf, sizeof(pathBuf), "%s%s%s", envBuf,
-             envBuf[envLength2 - 1] == '/' ? "" : "/",
-             "mirsa_live_edit.dylib");
+             envBuf[envLength2 - 1] == '/' ? "" : "/", stageName);
     RCLog(logger,
           @"RC DUO INJECT local_stage path=%s target_pid=%d bytes=%zu tmpdir=%@",
           pathBuf, targetPID, payloadSize,
           [NSString stringWithUTF8String:envBuf] ?: @"<non-utf8>");
+    struct stat dirSt;
+    memset(&dirSt, 0, sizeof(dirSt));
+    if (stat(envBuf, &dirSt) == 0) {
+        RCLog(logger,
+              @"RC DUO INJECT local_stage dir_stat ok=1 uid=%u gid=%u mode=0%o",
+              (unsigned)dirSt.st_uid, (unsigned)dirSt.st_gid,
+              (unsigned)(dirSt.st_mode & 07777));
+    } else {
+        RCLog(logger,
+              @"RC DUO INJECT local_stage dir_stat ok=0 errno=%d",
+              errno);
+    }
     errno = 0;
     int stageFD = open(pathBuf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int stageErrno = errno;
+    if (stageFD < 0) {
+        struct stat st;
+        memset(&st, 0, sizeof(st));
+        int statRC = lstat(pathBuf, &st);
+        RCLog(logger,
+              @"RC DUO INJECT local_stage open_failed errno=%d lstat=%d uid=%u gid=%u mode=0%o",
+              stageErrno, statRC, (unsigned)st.st_uid,
+              (unsigned)st.st_gid, (unsigned)(st.st_mode & 07777));
+        if (unlink(pathBuf) == 0) {
+            errno = 0;
+            stageFD = open(pathBuf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            stageErrno = errno;
+        }
+        if (stageFD < 0 && stageErrno == EACCES) {
+            /* While our wide-open sandbox extension is installed, ask for a
+             * concrete read-write token for this exact path and consume it. */
+            errno = 0;
+            char *token = sandbox_extension_issue_file(
+                "com.apple.app-sandbox.read-write", pathBuf, 0);
+            int issueErrno = errno;
+            int64_t tokenHandle = -1;
+            int hasToken = token != NULL;
+            if (token) {
+                tokenHandle = sandbox_extension_consume(token);
+                free(token);
+            }
+            int consumeErrno = errno;
+            RCLog(logger,
+                  @"RC DUO INJECT local_stage issue_token ok=%d handle=%lld issue_errno=%d consume_errno=%d",
+                  hasToken, (long long)tokenHandle, issueErrno, consumeErrno);
+            if (tokenHandle >= 0) {
+                errno = 0;
+                stageFD = open(pathBuf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                stageErrno = errno;
+            }
+        }
+    }
     if (stageFD < 0) {
         operationError = RCError(264, [NSString stringWithFormat:
             @"local sandbox-escaped open failed path=%s fd=%d errno=%d",
