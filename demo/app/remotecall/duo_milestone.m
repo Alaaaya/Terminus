@@ -11456,6 +11456,64 @@ static BOOL RCDuoPatchDylibTeamID(const uint8_t *payload, size_t payloadSize,
     return YES;
 }
 
+static void RCDuoReadDylibTeamID(const uint8_t *payload, size_t payloadSize,
+                                 char *out, size_t outSize,
+                                 krw_log_block_t logger) {
+    if (out && outSize) out[0] = 0;
+    if (!payload || payloadSize < 0x40 || !out || outSize < 2) return;
+    if (RCDuoLE32(payload) != 0xfeedfacfu) return;
+    uint32_t ncmds = RCDuoLE32(payload + 16);
+    size_t lcOff = 32;
+    int64_t sigOff = -1;
+    uint32_t sigSize = 0;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (lcOff + 8 > payloadSize) return;
+        uint32_t cmd = RCDuoLE32(payload + lcOff);
+        uint32_t cmdsize = RCDuoLE32(payload + lcOff + 4);
+        if (cmdsize < 8 || lcOff + cmdsize > payloadSize) return;
+        if (cmd == 0x1du && cmdsize >= 16) {
+            sigOff = (int64_t)RCDuoLE32(payload + lcOff + 8);
+            sigSize = RCDuoLE32(payload + lcOff + 12);
+            break;
+        }
+        lcOff += cmdsize;
+    }
+    if (sigOff < 0 || sigSize < 0x30 ||
+        (uint64_t)sigOff + sigSize > payloadSize) return;
+    const uint8_t *sig = payload + sigOff;
+    if (RCDuoBE32(sig) != 0xfade0cc0u) return;
+    uint32_t sigLen = RCDuoBE32(sig + 4);
+    uint32_t count = RCDuoBE32(sig + 8);
+    if (sigLen < 12 || sigLen > sigSize || count > 32 ||
+        12 + (uint64_t)count * 8 > sigLen) return;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t type = RCDuoBE32(sig + 12 + i * 8);
+        uint32_t off = RCDuoBE32(sig + 12 + i * 8 + 4);
+        if (type != 0) continue;
+        if ((uint64_t)off + 0x30 > sigLen) return;
+        const uint8_t *cd = sig + off;
+        if (RCDuoBE32(cd) != 0xfade0c02u) return;
+        uint32_t cdLen = RCDuoBE32(cd + 4);
+        uint32_t version = RCDuoBE32(cd + 8);
+        uint32_t flags = RCDuoBE32(cd + 12);
+        uint32_t teamOff = 0;
+        if (version >= 0x20200u && cdLen >= 52) teamOff = RCDuoBE32(cd + 48);
+        RCLog(logger,
+              @"RC DUO INJECT source_dylib cd_len=%u version=0x%x flags=0x%x sig_len=%u blobs=%u team_off=%u",
+              cdLen, version, flags, sigLen, count, teamOff);
+        if (teamOff && teamOff < cdLen && (uint64_t)off + teamOff < sigLen) {
+            const char *team = (const char *)(cd + teamOff);
+            size_t maxLen = cdLen - teamOff;
+            size_t len = strnlen(team, maxLen);
+            if (len > 0 && len < outSize) {
+                memcpy(out, team, len);
+                out[len] = 0;
+            }
+        }
+        return;
+    }
+}
+
 static BOOL RCDuoStageLocalFile(const char *path, const uint8_t *bytes,
                                size_t size, krw_log_block_t logger,
                                NSError **error) {
@@ -11598,9 +11656,13 @@ static BOOL RCDuoInjectDylibBodyLocal(
     char envBuf[320] = {0};
     char pathBuf[512] = {0};
     char teamID[80] = {0};
+    char sourceTeamID[80] = {0};
     uint8_t *patchedPayload = NULL;
     const uint8_t *stagePayload = payload;
     size_t stagePayloadSize = payloadSize;
+    uint64_t selfProc = 0, selfRawTextvp = 0, selfRawTextoff = 0;
+    uint64_t targetRawTextvp = 0, targetRawTextoff = 0;
+    BOOL textvpSwapped = NO, textoffSwapped = NO;
     uint8_t table[0x20];
     memset(table, 0, sizeof(table));
 
@@ -11686,11 +11748,14 @@ static BOOL RCDuoInjectDylibBodyLocal(
         RCLog(logger, @"RC DUO INJECT target team=%@ category=%u flags=0x%08x",
               [NSString stringWithUTF8String:teamID] ?: @"<bad>",
               catVal, statusVal);
-        if (!RCDuoPatchDylibTeamID(payload, payloadSize, teamID, YES,
-                &patchedPayload, &stagePayloadSize, logger, &operationError)) {
-            goto cleanup;
-        }
-        stagePayload = patchedPayload;
+        RCDuoReadDylibTeamID(payload, payloadSize, sourceTeamID,
+                             sizeof(sourceTeamID), logger);
+        RCLog(logger,
+              @"RC DUO INJECT source_team=%@ target_team=%@ patch=skipped",
+              [NSString stringWithUTF8String:sourceTeamID] ?: @"<none>",
+              [NSString stringWithUTF8String:teamID] ?: @"<bad>");
+        stagePayload = payload;
+        stagePayloadSize = payloadSize;
     }
     if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, getenvFn,
@@ -11733,7 +11798,7 @@ static BOOL RCDuoInjectDylibBodyLocal(
     snprintf(pathBuf, sizeof(pathBuf), "%s%s%s", envBuf,
              envBuf[envLength2 - 1] == '/' ? "" : "/", stageName);
     RCLog(logger,
-          @"RC DUO INJECT local_stage path=%s target_pid=%d bytes=%zu mode=adhoc tmpdir=%@",
+          @"RC DUO INJECT local_stage path=%s target_pid=%d bytes=%zu mode=orig tmpdir=%@",
           pathBuf, targetPID, stagePayloadSize,
           [NSString stringWithUTF8String:envBuf] ?: @"<non-utf8>");
     struct stat dirSt;
@@ -11773,15 +11838,97 @@ static BOOL RCDuoInjectDylibBodyLocal(
     RCLog(logger,
           @"RC DUO INJECT csflags_skip=1 reason=ro-zone team=%@",
           [NSString stringWithUTF8String:teamID] ?: @"<bad>");
-    if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
-            exceptionPort, pending, pendingActive, dlopenFn,
-            pathBuffer, 2, 0, 0, &handle, logger, &operationError,
-            @"local-dlopen")) goto cleanup;
+    /* Temporarily point TikTok's proc->p_textvp at Demo's own executable
+     * vnode.  The embedded dylib is signed with the same identity/team as
+     * Demo's executable (unmodified CMS), so AMFI's library-validation check
+     * compares equal Team IDs/categories and dyld's own csops(TEAMID) sees
+     * the same team.  p_textvp is a process-independent-data PAC pointer
+     * with a type discriminator, so copying the raw signed qword is valid. */
+    if (!RCReadSessionBegin(&operationError,
+                            @"textvp swap read")) goto cleanup;
+    gRCProcFindLogger = logger;
+    BOOL swapReadOK = RCResolveProcByPID(getpid(), krw_info().kernelSlide,
+                                         &selfProc, &operationError) &&
+        RCRead64(selfProc + 0x538, &selfRawTextvp, &operationError,
+                 @"self p_textvp") &&
+        RCRead64(selfProc + 0x540, &selfRawTextoff, &operationError,
+                 @"self p_textoff") &&
+        RCRead64(targetProc + 0x538, &targetRawTextvp, &operationError,
+                 @"target p_textvp") &&
+        RCRead64(targetProc + 0x540, &targetRawTextoff, &operationError,
+                 @"target p_textoff");
+    NSError *swapSessionError = nil;
+    BOOL swapEnded = RCReadSessionEnd(&swapSessionError,
+                                      @"textvp swap read");
+    if (!swapEnded && swapReadOK) {
+        operationError = swapSessionError;
+        swapReadOK = NO;
+    }
+    if (!swapReadOK) goto cleanup;
+    uint64_t selfCanonical = RCPointerForAccess(selfRawTextvp);
+    uint64_t targetCanonical = RCPointerForAccess(targetRawTextvp);
+    RCLog(logger,
+          @"RC DUO INJECT textvp self_proc=0x%016llx self=0x%016llx(canon=0x%016llx)/0x%016llx target=0x%016llx(canon=0x%016llx)/0x%016llx",
+          (unsigned long long)selfProc, (unsigned long long)selfRawTextvp,
+          (unsigned long long)selfCanonical,
+          (unsigned long long)selfRawTextoff,
+          (unsigned long long)targetRawTextvp,
+          (unsigned long long)targetCanonical,
+          (unsigned long long)targetRawTextoff);
+    if (!selfRawTextvp || !RCIsKernelPointer(selfCanonical) ||
+        !targetRawTextvp || !RCIsKernelPointer(targetCanonical)) {
+        operationError = RCError(283,
+            @"proc p_textvp offset/values did not validate");
+        goto cleanup;
+    }
+    if (selfRawTextoff != targetRawTextoff) {
+        if (!RCWrite64(targetProc + 0x540, selfRawTextoff, &operationError,
+                       @"textvp swap textoff")) goto cleanup;
+        textoffSwapped = YES;
+    }
+    if (selfRawTextvp != targetRawTextvp) {
+        if (!RCWrite64(targetProc + 0x538, selfRawTextvp, &operationError,
+                       @"textvp swap")) goto cleanup;
+        textvpSwapped = YES;
+    }
+    RCLog(logger,
+          @"RC DUO INJECT textvp_swap=1 source_team=%@ target_team=%@",
+          [NSString stringWithUTF8String:sourceTeamID] ?: @"<none>",
+          [NSString stringWithUTF8String:teamID] ?: @"<bad>");
+    BOOL dlopenCallOK = RCDuoCallRemote(signer, targetThread,
+            targetOriginalOptions, exceptionPort, pending, pendingActive,
+            dlopenFn, pathBuffer, 2, 0, 0, &handle, logger,
+            &operationError, @"local-dlopen");
+    /* Restore TikTok's executable vnode immediately after dlopen. */
+    if (textvpSwapped) {
+        NSError *restoreErr = nil;
+        if (!RCWrite64(targetProc + 0x538, targetRawTextvp, &restoreErr,
+                       @"textvp restore")) {
+            RCLog(logger, @"RC DUO INJECT textvp_restore=FAIL error=%@",
+                  restoreErr.localizedDescription ?: @"unknown");
+            if (!operationError) operationError = restoreErr;
+        } else {
+            textvpSwapped = NO;
+            RCLog(logger, @"RC DUO INJECT textvp_restored=1");
+        }
+    }
+    if (textoffSwapped) {
+        NSError *restoreErr = nil;
+        if (!RCWrite64(targetProc + 0x540, targetRawTextoff, &restoreErr,
+                       @"textoff restore")) {
+            RCLog(logger, @"RC DUO INJECT textoff_restore=FAIL error=%@",
+                  restoreErr.localizedDescription ?: @"unknown");
+            if (!operationError) operationError = restoreErr;
+        } else {
+            textoffSwapped = NO;
+        }
+    }
+    if (!dlopenCallOK) goto cleanup;
     uint64_t canonicalHandle = handle & kDuoUserVAMask;
     if (!handle || !canonicalHandle) {
         RCDuoLogRemoteDlerror(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, dlerrorFn, strlenFn,
-            targetProc, logger, @"adhoc");
+            targetProc, logger, @"orig");
         operationError = RCError(268, [NSString stringWithFormat:
             @"target dlopen returned null handle=0x%016llx", handle]);
         goto cleanup;
@@ -11791,6 +11938,24 @@ static BOOL RCDuoInjectDylibBodyLocal(
           handle, targetPID, pathBuf);
     success = YES;
 cleanup:
+    if (textvpSwapped) {
+        NSError *err = nil;
+        if (RCWrite64(targetProc + 0x538, targetRawTextvp, &err,
+                      @"cleanup textvp restore")) {
+            textvpSwapped = NO;
+            RCLog(logger, @"RC DUO INJECT cleanup_textvp_restored=1");
+        } else {
+            RCLog(logger, @"RC DUO INJECT cleanup_textvp_restore_failed=1");
+            if (!operationError) operationError = err;
+        }
+    }
+    if (textoffSwapped) {
+        NSError *err = nil;
+        if (RCWrite64(targetProc + 0x540, targetRawTextoff, &err,
+                      @"cleanup textoff restore")) {
+            textoffSwapped = NO;
+        }
+    }
     if (csflagsPatched) {
         NSError *restoreError = nil;
         BOOL restored = csflagsAlias &&
