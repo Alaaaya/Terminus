@@ -55,26 +55,10 @@ static BOOL RunDuo(void (^report)(DemoPhase))
     NSError *error = nil;
     BOOL connected = RCDuoWorkerIOConnect(&io, NULL, &error);
     BOOL attached = connected && krw_duo_attach_worker_io(&io, &error);
-    if (attached) {
-        NSError *diagError = nil;
-        BOOL diagPassed = krw_duo_diag_list_processes(
-            ^(NSString *line) { DemoLog(line); }, &diagError);
-        DemoLog([NSString stringWithFormat:
-            @"Diagnostic process list pass=%d error=%@",
-            diagPassed,
-            diagError.localizedDescription ?: @"none"]);
-    }
-    BOOL passed = attached && krw_duo_remote_call(^(NSInteger stage) {
-        ReportRemoteCallStage(report, stage);
-    }, ^(NSString *line) {
-        DemoLog(line);
-    }, &error);
-    if (!passed) {
-        DemoLog([NSString stringWithFormat:@"Duo RemoteCall failed: %@",
-            error.localizedDescription ?: @"unknown error"]);
-    }
 
-    BOOL injectionPassed = YES;
+    ReportRemoteCallStage(report, 1);
+    BOOL injectionPassed = NO;
+    NSError *injectionFailure = nil;
     if (attached && !krw_duo_worker_io_quarantined()) {
         NSString *payloadPath = [NSBundle.mainBundle
             pathForResource:@"MirsaLiveEdit" ofType:@"dylib"];
@@ -85,7 +69,9 @@ static BOOL RunDuo(void (^report)(DemoPhase))
             payloadPath ?: @"missing",
             (unsigned long)payload.length]);
         if (!payload.length) {
-            injectionPassed = NO;
+            injectionFailure = [NSError errorWithDomain:@"Demo"
+                code:1 userInfo:@{NSLocalizedDescriptionKey:
+                    @"injection payload missing"}];
             DemoLog(@"Dylib injection skipped: payload missing");
         } else {
             NSError *injectError = nil;
@@ -95,6 +81,42 @@ static BOOL RunDuo(void (^report)(DemoPhase))
                 @"Dylib injection target=TikTok pass=%d error=%@",
                 injected, injectError.localizedDescription ?: @"none"]);
             injectionPassed = injected;
+            if (!injected) {
+                injectionFailure = injectError ?: [NSError errorWithDomain:@"Demo"
+                    code:2 userInfo:@{NSLocalizedDescriptionKey:
+                        @"injection failed"}];
+            }
+        }
+    } else if (!attached) {
+        injectionFailure = error ?: [NSError errorWithDomain:@"Demo"
+            code:3 userInfo:@{NSLocalizedDescriptionKey:
+                @"worker I/O attach failed"}];
+    }
+
+    if (!injectionPassed && attached &&
+        !krw_duo_worker_io_quarantined()) {
+        NSError *diagError = nil;
+        BOOL diagPassed = krw_duo_diag_list_processes(
+            ^(NSString *line) { DemoLog(line); }, &diagError);
+        DemoLog([NSString stringWithFormat:
+            @"Diagnostic process list pass=%d error=%@",
+            diagPassed,
+            diagError.localizedDescription ?: @"none"]);
+    }
+
+    BOOL overlayPassed = YES;
+    if (injectionPassed && attached &&
+        [NSProcessInfo.processInfo.arguments containsObject:@"--rc-overlay"]) {
+        NSError *overlayError = nil;
+        overlayPassed = krw_duo_remote_call(^(NSInteger stage) {
+            ReportRemoteCallStage(report, stage);
+        }, ^(NSString *line) {
+            DemoLog(line);
+        }, &overlayError);
+        if (!overlayPassed) {
+            DemoLog([NSString stringWithFormat:
+                @"Duo RemoteCall failed: %@",
+                overlayError.localizedDescription ?: @"unknown error"]);
         }
     }
 
@@ -103,7 +125,16 @@ static BOOL RunDuo(void (^report)(DemoPhase))
         RCDuoWorkerIOQuiesce(&io, NULL);
         RCDuoWorkerIOClose(&io);
     }
-    return passed && injectionPassed;
+    BOOL passed = attached && injectionPassed && overlayPassed;
+    if (!passed) {
+        DemoLog([NSString stringWithFormat:
+            @"Duo FINAL injection=%d error=%@",
+            injectionPassed,
+            injectionFailure.localizedDescription ?: @"none"]);
+    } else {
+        DemoLog(@"Duo FINAL injection=1 target=TikTok");
+    }
+    return passed;
 }
 
 static BOOL RunLegacy(KRWInfo info, void (^report)(DemoPhase))
