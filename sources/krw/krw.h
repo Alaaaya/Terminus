@@ -3,6 +3,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 typedef void (^krw_log_block_t)(NSString *line);
+typedef void (*krw_critical_trace_fn_t)(const char *line);
 
 typedef NS_ENUM(NSInteger, KRWStatus) {
     KRWStatusOK = 0,
@@ -61,6 +62,10 @@ typedef struct {
 /// Public buffer reads and writes then use the socket in chunks of at most
 /// eight bytes, with write readback and rollback on failure.
 FOUNDATION_EXPORT int krw_init(krw_log_block_t _Nullable logger);
+/// Installs a low-allocation C checkpoint sink used by panic-prone exact-store
+/// paths. Pass NULL to detach it. The sink must not allocate Objective-C
+/// objects; it is called while the process may be under kernel-watchdog stress.
+FOUNDATION_EXPORT void krw_set_critical_trace(krw_critical_trace_fn_t _Nullable tracer);
 FOUNDATION_EXPORT int krw_deinit(void);
 FOUNDATION_EXPORT int krw_kreadbuf(uint64_t kaddr,
                                    void *output,

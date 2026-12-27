@@ -7,6 +7,8 @@
 #import "rc_compat.h"
 #import "remotecall.h"
 
+#import <unistd.h>
+
 static void DemoLog(NSString *line)
 {
     NSLog(@"[Demo] %@", line);
@@ -26,6 +28,7 @@ static void DemoLog(NSString *line)
         dataUsingEncoding:NSUTF8StringEncoding];
     @try {
         [handle writeData:data];
+        fsync(handle.fileDescriptor);
     } @catch (__unused NSException *exception) {
     }
 }

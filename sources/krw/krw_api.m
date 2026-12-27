@@ -1,13 +1,27 @@
 #import "krw_internal.h"
 
 #import <mach/mach_time.h>
+#import <stdarg.h>
+#import <stdio.h>
 
 extern void KRWSetKASLRROnly(BOOL enabled);
 
 static KRWContext *gContext;
 static krw_log_block_t gLogger;
+static krw_critical_trace_fn_t gCriticalTracer;
 static NSString *gLastError = @"";
 static const NSTimeInterval KRWDeinitQuiesceTimeout = 180.0;
+
+static void KRTraceAPI(const char *format, ...) {
+    krw_critical_trace_fn_t tracer = gCriticalTracer;
+    if (!tracer || !format) return;
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    int written = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (written > 0) tracer(line);
+}
 
 static NSRecursiveLock *GlobalLock(void) {
     static NSRecursiveLock *lock;
@@ -42,6 +56,17 @@ static uint64_t ElapsedMilliseconds(uint64_t startTicks) {
     __uint128_t nanoseconds = (__uint128_t)elapsedTicks * timebase.numer /
         timebase.denom;
     return (uint64_t)(nanoseconds / 1000000ULL);
+}
+
+void krw_set_critical_trace(krw_critical_trace_fn_t tracer) {
+    NSRecursiveLock *lock = GlobalLock();
+    [lock lock];
+    @try {
+        gCriticalTracer = tracer;
+        if (gContext) [gContext setCriticalTracer:tracer];
+    } @finally {
+        [lock unlock];
+    }
 }
 
 static int SetError(KRWStatus status, NSString *message) {
@@ -197,6 +222,7 @@ int krw_init(krw_log_block_t logger) {
         if (!gContext) {
             gContext = [[KRWContext alloc] initWithLogger:gLogger];
         }
+        if (gCriticalTracer) [gContext setCriticalTracer:gCriticalTracer];
 
         NSError *error = nil;
         if (![gContext initializeWithError:&error]) {
@@ -402,7 +428,9 @@ int krw_kread_bulk_session_end(void) {
                 @"bulk cleanup requested without a context");
         }
         NSError *error = nil;
-        if (![gContext endBulkReadSessionWithError:&error]) {
+        BOOL ended = [gContext endBulkReadSessionWithError:&error];
+        [gContext setSuppressLogging:NO];
+        if (!ended) {
             return SetError(KRWStatusPrimitiveFailed,
                 error.localizedDescription ?: @"bulk session cleanup failed");
         }
@@ -490,23 +518,36 @@ int krw_kwrite64_exact(uint64_t address, uint64_t value) {
     NSRecursiveLock *lock = GlobalLock();
     [lock lock];
     @try {
+        KRTraceAPI("api_exact enter address=0x%016llx value=0x%016llx",
+            address, value);
         if (!gContext.ready) {
+            KRTraceAPI("api_exact not_ready address=0x%016llx", address);
             return SetError(KRWStatusNotReady, @"kwrite64_exact before krw_init");
         }
         if ([gContext supportsStableSocketCarrier]) {
+            KRTraceAPI("api_exact route=socket address=0x%016llx", address);
             return krw_kwritebuf(address, &value, sizeof(value));
         }
+        KRTraceAPI("api_exact calling_context address=0x%016llx", address);
         NSError *error = nil;
-        if (![gContext write64ExactAtAddress:address value:value error:&error]) {
+        BOOL written = [gContext write64ExactAtAddress:address value:value
+                                                 error:&error];
+        KRTraceAPI("api_exact context_returned address=0x%016llx ok=%d",
+            address, written);
+        if (!written) {
+            KRTraceAPI("api_exact failed address=0x%016llx", address);
             return SetError(KRWStatusPrimitiveFailed,
                 [NSString stringWithFormat:@"kwrite64_exact %@ failed: %@",
                     Hex64(address),
                     error.localizedDescription ?: gContext.lastError]);
         }
         gLastError = @"";
+        KRTraceAPI("api_exact recording_pass address=0x%016llx", address);
         [gContext recordAPIEvent:[NSString stringWithFormat:
             @"KRW_API kwrite64_exact PASS address=%@ value=%@ elapsed_ms=%llu",
             Hex64(address), Hex64(value), ElapsedMilliseconds(start)]];
+        KRTraceAPI("api_exact pass address=0x%016llx elapsed_ms=%llu",
+            address, ElapsedMilliseconds(start));
         return KRWStatusOK;
     } @finally {
         [lock unlock];
@@ -517,13 +558,17 @@ int krw_transport_quiesce(uint32_t timeout_ms) {
     NSRecursiveLock *lock = GlobalLock();
     [lock lock];
     @try {
+        KRTraceAPI("api_quiesce enter timeout_ms=%u", timeout_ms);
         if (!gContext) {
             return SetError(KRWStatusNotReady,
                 @"transport quiesce requested without a context");
         }
         NSError *error = nil;
         NSTimeInterval timeout = (NSTimeInterval)timeout_ms / 1000.0;
-        if (![gContext quiesceTransportWithTimeout:timeout error:&error]) {
+        BOOL quiesced = [gContext quiesceTransportWithTimeout:timeout
+                                                         error:&error];
+        KRTraceAPI("api_quiesce returned ok=%d", quiesced);
+        if (!quiesced) {
             return SetError(KRWStatusPrimitiveFailed,
                 error.localizedDescription ?: @"ANE unload drain failed");
         }

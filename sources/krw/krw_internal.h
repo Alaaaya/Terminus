@@ -14,6 +14,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (instancetype)initWithLogger:(krw_log_block_t)logger;
 - (void)setSuppressLogging:(BOOL)suppress;
+- (void)setCriticalTracer:(krw_critical_trace_fn_t _Nullable)tracer;
 - (BOOL)initializeWithError:(NSError **)error;
 - (BOOL)zero64AtAddress:(uint64_t)address error:(NSError **)error;
 - (BOOL)write64MaxAtAddress:(uint64_t)address

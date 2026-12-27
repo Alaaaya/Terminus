@@ -21,11 +21,23 @@ void KRWSetKASLRROnly(BOOL enabled) { gTerminusForceKASLROnly = enabled; }
 #import <sys/mman.h>
 #import <sys/sysctl.h>
 #import <sys/time.h>
+#import <stdarg.h>
+#import <stdio.h>
 #import <stdlib.h>
 #import <string.h>
 #import <unistd.h>
 
 static NSString *const KRWErrorDomain = @"com.0xjohnny.krw";
+
+static void KRTraceC(krw_critical_trace_fn_t tracer, const char *format, ...) {
+    if (!tracer) return;
+    char line[512];
+    va_list args;
+    va_start(args, format);
+    int written = vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (written > 0) tracer(line);
+}
 
 static const uint64_t kScratchChildAOffset = 0x800ULL;
 static const uint64_t kScratchChildBOffset = 0xa00ULL;
@@ -812,6 +824,7 @@ static BOOL RelayBytesEqual(NSData *left, NSData *right,
     BOOL _diagnosticReadPoison;
     BOOL _kaslrOnly;
     BOOL _suppressLogging;
+    krw_critical_trace_fn_t _criticalTracer;
     uint64_t _kaslrStartTicks;
     BOOL _bulkReadSessionActive;
     uint64_t _bulkReadControl;
@@ -1138,6 +1151,10 @@ static void KSLideLogToContext(void *opaque, const char *message) {
 
 - (void)setSuppressLogging:(BOOL)suppress {
     _suppressLogging = suppress;
+}
+
+- (void)setCriticalTracer:(krw_critical_trace_fn_t)tracer {
+    _criticalTracer = tracer;
 }
 
 - (void)emit:(NSString *)line {
@@ -2409,9 +2426,13 @@ static void KSLideLogToContext(void *opaque, const char *message) {
              loadResult:(KRWModelLoadResult * _Nullable * _Nullable)loadResult
                   error:(NSError **)error {
     if (loadResult) *loadResult = nil;
+    KRTraceC(_criticalTracer, "zero64 enter target=0x%016llx", address);
     if (![self validateAlignedWriteAddress:address error:error]) return NO;
     if (_profile->zeroMapCount == 2 &&
         ![self prepareZeroRedirectScratchWithError:error]) return NO;
+    KRTraceC(_criticalTracer,
+        "zero64 model_ready target=0x%016llx zero_maps=%u redirect_ready=%d",
+        address, _profile->zeroMapCount, _zeroRedirectScratchReady);
     if (_zeroTemplate.length != _profile->zeroTemplateSize ||
         !_zeroMapLayoutReady ||
         _zeroMapLayout.pairCount != _profile->zeroMapCount ||
@@ -2482,9 +2503,15 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                 (uint32_t)(encoded >> 32));
     }
     uint64_t operationStart = mach_absolute_time();
+    KRTraceC(_criticalTracer,
+        "zero64 load_begin target=0x%016llx model_len=%lu suppress=%d",
+        address, (unsigned long)model.length, _suppressLogging);
     [self emit:[NSString stringWithFormat:@"zero64 begin target=%@", Hex64(address)]];
     KRWModelLoadResult *result = [_transport loadModelData:model
         tag:[NSString stringWithFormat:@"zero-%016llx", address] error:error];
+    KRTraceC(_criticalTracer,
+        "zero64 load_returned target=0x%016llx result=%p",
+        address, (__bridge void *)result);
     if (!result) return [self fail:@"zero64 transport failure" code:25 error:error];
     // The native H12 runtime graph is structurally complete, so the parser
     // returns a live program after processing the malicious PlanarMap pair.
@@ -2495,6 +2522,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         result.loaded && result.programHandle != 0 &&
         result.numInputs == 8 && result.numOutputs == 1 && !result.loadError;
     BOOL completed = h12Completed || [self acceptsCompletedModelLoad:result];
+    KRTraceC(_criticalTracer,
+        "zero64 validated target=0x%016llx completed=%d exception=%d loaded=%d",
+        address, completed, result.exceptionRaised, result.loaded);
     if (!completed &&
         ![self expectedFailResult:result op:@"zero64" error:error]) return NO;
     if (loadResult) *loadResult = result;
@@ -2517,6 +2547,8 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                   loadResult:(KRWModelLoadResult * _Nullable * _Nullable)loadResult
                        error:(NSError **)error {
     if (loadResult) *loadResult = nil;
+    KRTraceC(_criticalTracer,
+        "max64 enter target=0x%016llx value=0x%016llx", address, value);
     if (![self validateMaxWriteAddress:address error:error]) return NO;
     if (_profile->writeLowPlane == 0 || _profile->writeHighPlane == 0) {
         return [self fail:@"write carrier is not pinned for this build"
@@ -2572,6 +2604,9 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     }
     Write64(model, 0x5158, 0);
     uint64_t operationStart = mach_absolute_time();
+    KRTraceC(_criticalTracer,
+        "max64 load_begin target=0x%016llx value=0x%016llx suppress=%d",
+        address, value, _suppressLogging);
     if (!_suppressLogging) {
         [self emit:[NSString stringWithFormat:@"write64_max begin target=%@ value=%@",
             Hex64(address), Hex64(value)]];
@@ -2584,11 +2619,17 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     KRWModelLoadResult *result = [_transport loadModelData:model
         tag:maxTag
         error:error];
+    KRTraceC(_criticalTracer,
+        "max64 load_returned target=0x%016llx value=0x%016llx result=%p",
+        address, value, (__bridge void *)result);
     if (!result) return [self fail:@"write64_max transport failure" code:27 error:error];
     BOOL h18Completed = _profile->zeroMapCount == 2 &&
         !result.exceptionRaised && result.loaded && result.programHandle != 0 &&
         result.numInputs == 7 && result.numOutputs == 1;
     BOOL completed = h18Completed || [self acceptsCompletedModelLoad:result];
+    KRTraceC(_criticalTracer,
+        "max64 validated target=0x%016llx value=0x%016llx completed=%d exception=%d loaded=%d",
+        address, value, completed, result.exceptionRaised, result.loaded);
     if (!completed &&
         ![self expectedFailResult:result op:@"write64_max" error:error]) return NO;
     if (loadResult) *loadResult = result;
@@ -2618,14 +2659,42 @@ static void KSLideLogToContext(void *opaque, const char *message) {
     if (zeroLoadResult) *zeroLoadResult = nil;
     if (maxLoadResult) *maxLoadResult = nil;
     if (![self validateAlignedWriteAddress:address error:error]) return NO;
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 begin target=0x%016llx value=0x%016llx",
+        address, value);
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 zero64_begin target=0x%016llx", address);
     if (![self zero64AtAddress:address loadResult:zeroLoadResult
-                         error:error]) return NO;
-    if (value == 0) return YES;
+                         error:error]) {
+        KRTraceC(_criticalTracer,
+            "bootstrap_write64 zero64_failed target=0x%016llx", address);
+        return NO;
+    }
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 zero64_done target=0x%016llx", address);
+    if (value == 0) {
+        KRTraceC(_criticalTracer,
+            "bootstrap_write64 done target=0x%016llx value=0", address);
+        return YES;
+    }
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 max64_begin target=0x%016llx value=0x%016llx",
+        address, value);
     if (![self write64MaxAtAddress:address value:value
-                        loadResult:maxLoadResult error:error]) return NO;
+                        loadResult:maxLoadResult error:error]) {
+        KRTraceC(_criticalTracer,
+            "bootstrap_write64 max64_failed target=0x%016llx", address);
+        return NO;
+    }
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 max64_done target=0x%016llx value=0x%016llx",
+        address, value);
     [self emit:[NSString stringWithFormat:
         @"bootstrap_write64 composed disposable=%@ value=%@",
         Hex64(address), Hex64(value)]];
+    KRTraceC(_criticalTracer,
+        "bootstrap_write64 done target=0x%016llx value=0x%016llx",
+        address, value);
     return YES;
 }
 
@@ -2964,12 +3033,18 @@ static void KSLideLogToContext(void *opaque, const char *message) {
                          value:(uint64_t)value
                          error:(NSError **)error {
     uint64_t exactStart = mach_absolute_time();
+    KRTraceC(_criticalTracer,
+        "write64_exact enter target=0x%016llx value=0x%016llx capabilities=0x%llx suppress=%d",
+        address, value, self.capabilities, _suppressLogging);
     if (!(self.capabilities & KRWCapabilityArbitraryMappedWrite)) {
         return [self fail:
             @"write64_exact is unavailable for a read-only profile"
                          code:72 error:error];
     }
     if (![self validateAlignedWriteAddress:address error:error]) return NO;
+    KRTraceC(_criticalTracer,
+        "write64_exact validated target=0x%016llx value=0x%016llx",
+        address, value);
     uint64_t targetEnd = 0;
     if (__builtin_add_overflow(address, 8ULL, &targetEnd) ||
         !IsCanonicalKernelAddress(targetEnd - 1)) {
@@ -2981,19 +3056,39 @@ static void KSLideLogToContext(void *opaque, const char *message) {
         // Clear the target first so the unsigned-max carrier produces the
         // requested value exactly. UINT64_MAX needs no destructive clear.
         const BOOL transientTargetZero = value != UINT64_MAX;
+        NSString *route = ComposedExactWriteRoute(_profile);
+        KRTraceC(_criticalTracer,
+            "write64_exact composed_begin target=0x%016llx value=0x%016llx route=%s transient_zero=%d",
+            address, value, route.UTF8String ?: "unknown", transientTargetZero);
         BOOL issued = transientTargetZero ?
             [self bootstrapWrite64AtAddress:address value:value error:error] :
             [self write64MaxAtAddress:address value:value error:error];
-        if (!issued) return NO;
-        NSString *route = ComposedExactWriteRoute(_profile);
+        KRTraceC(_criticalTracer,
+            "write64_exact composed_returned target=0x%016llx issued=%d",
+            address, issued);
+        if (!issued) {
+            KRTraceC(_criticalTracer,
+                "write64_exact composed_failed target=0x%016llx", address);
+            return NO;
+        }
         // H18 loadModelData can return before the final mapped store is
         // visible. Its hardware-bounded completion window does not apply to
         // the synchronous H12 post-store reject.
         if (_profile->zeroMapCount == 2) {
+            KRTraceC(_criticalTracer,
+                "write64_exact settle_begin target=0x%016llx ms=1200 route=%s",
+                address, route.UTF8String ?: "unknown");
             usleep(1200 * 1000);
+            KRTraceC(_criticalTracer,
+                "write64_exact settle_done target=0x%016llx ms=1200",
+                address);
             [self emit:[NSString stringWithFormat:
                 @"write64_exact settle_ms=1200 route=%@", route]];
         }
+        KRTraceC(_criticalTracer,
+            "write64_exact pass target=0x%016llx value=0x%016llx route=%s total_ms=%llu",
+            address, value, route.UTF8String ?: "unknown",
+            ElapsedMilliseconds(exactStart));
         [self emit:[NSString stringWithFormat:
             @"write64_exact PASS target=%@ value=%@ route=%@ transient_target_zero=%d total_ms=%llu",
             Hex64(address), Hex64(value), route, transientTargetZero,
