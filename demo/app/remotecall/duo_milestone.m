@@ -11545,20 +11545,18 @@ static BOOL RCDuoReadTaskSuspendState(uint64_t task,
     if (!task) return NO;
     uint64_t counts = 0, stateQword = 0;
     NSError *readError = nil;
-    NSError *sessionError = nil;
-    BOOL readOK = NO, ended = NO;
-    if (RCReadSessionBegin(&readError, @"resume task state")) {
-        readOK = RCRead64(task + 0x80, &counts, &readError,
-                          @"resume task counts") &&
-            RCRead64(task + 0x410, &stateQword, &readError,
-                     @"resume task state qword");
-        ended = RCReadSessionEnd(&sessionError, @"resume task state");
-    }
-    if (!readOK || !ended) {
+    /* Two individual worker reads are much faster than one bulk read
+     * session (whose begin/end round trips each cost ~1.5s), so this helper
+     * can be polled cheaply while the user brings TikTok to the foreground. */
+    BOOL readOK = RCRead64(task + 0x80, &counts, &readError,
+                           @"resume task counts") &&
+        RCRead64(task + 0x410, &stateQword, &readError,
+                 @"resume task state qword");
+    if (!readOK) {
         RCLog(logger,
               @"RC DUO RESUME state_read_failed task=0x%016llx err=%@",
               (unsigned long long)task,
-              (sessionError ?: readError).localizedDescription ?: @"?");
+              readError.localizedDescription ?: @"?");
         return NO;
     }
     uint32_t suspendCount = (uint32_t)counts;
@@ -11641,42 +11639,35 @@ BOOL krw_duo_inject_dylib(const char *targetName, NSData *payload,
                 RCLog(logger,
                       @"RC DUO RESUME direct pid=%d result=%d errno=%d",
                       resolvedPID, direct, directErrno);
-                if (direct != 0) {
-                    int helperResult = -1;
-                    NSError *helperError = nil;
-                    BOOL helperRan = RCRemoteSyscallInProcess(
-                        "runningboardd", 434,
-                        (uint64_t)(uint32_t)resolvedPID,
-                        &helperResult, logger, &helperError);
-                    RCLog(logger,
-                          @"RC DUO RESUME helper process=runningboardd pid=%d ran=%d result=%d err=%@",
-                          resolvedPID, helperRan, helperResult,
-                          helperError.localizedDescription ?: @"none");
-                    if (!helperRan || helperResult != 0) {
-                        if (error) *error = RCError(228,
-                            [NSString stringWithFormat:
-                                @"runningboardd pid_resume failed: ran=%d result=%d err=%@",
-                                helperRan, helperResult,
-                                helperError.localizedDescription ?: @"none"]);
-                        return NO;
+                /* The app is background-suspended while Demo is foreground.
+                 * The demo runs under a UIKit background task; the user opens
+                 * TikTok right after tapping do it, and RunningBoard resumes
+                 * it normally.  Poll cheaply for that foreground transition
+                 * before deciding the target is still suspended. */
+                for (unsigned waitTick = 0; suspended && waitTick < 60;
+                     ++waitTick) {
+                    usleep(100000);
+                    if (!RCDuoReadTaskSuspendState(
+                            resolvedTask, &suspendCount, &userStopCount,
+                            &pidsuspended, &frozen, logger)) {
+                        break;
+                    }
+                    suspended = suspendCount > 0 || userStopCount > 0 ||
+                        (pidsuspended & 1U) != 0;
+                    if (!suspended) {
+                        RCLog(logger,
+                              @"RC DUO RESUME foreground_pid=%d tick=%u suspend=%u user_stop=%u pidsuspended=%u",
+                              resolvedPID, waitTick + 1, suspendCount,
+                              userStopCount, pidsuspended);
                     }
                 }
-                if (!RCDuoReadTaskSuspendState(resolvedTask, &suspendCount,
-                                               &userStopCount,
-                                               &pidsuspended, &frozen,
-                                               logger)) {
-                    if (error) *error = RCError(229,
-                        @"could not verify target task resume state");
-                    return NO;
-                }
-                if (suspendCount > 0 || userStopCount > 0 ||
-                    (pidsuspended & 1U) != 0) {
+                if (suspended) {
                     RCLog(logger,
                           @"RC DUO RESUME incomplete pid=%d suspend=%u user_stop=%u pidsuspended=%u; aborting before target EXC_GUARD",
                           resolvedPID, suspendCount, userStopCount,
                           pidsuspended);
                     if (error) *error = RCError(230,
-                        @"target task remained suspended after pid_resume");
+                        @"TikTok is still suspended; open TikTok right after tapping do it and retry");
                     return NO;
                 }
                 RCLog(logger,

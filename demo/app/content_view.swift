@@ -16,17 +16,18 @@ struct ContentView: View {
 
     @State private var phase: Phase = .idle
     @State private var failureDetail = ""
+    @State private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
 
     private var title: String {
         switch phase {
         case .idle: return "do it"
         case .failed: return "failed — reboot and try again"
         case .kaslr: return "defeating kASLR..."
-        case .exploit: return "running exploit..."
-        case .find: return "finding SpringBoard..."
-        case .remote: return "remotecalling... (1/3)"
-        case .remote2: return "remotecalling... (2/3)"
-        case .remote3: return "remotecalling... (3/3)"
+        case .exploit: return "open TikTok now!"
+        case .find: return "open TikTok now!"
+        case .remote: return "open TikTok now! (1/3)"
+        case .remote2: return "open TikTok now! (2/3)"
+        case .remote3: return "open TikTok now! (3/3)"
         case .done: return "done!"
         }
     }
@@ -48,6 +49,14 @@ struct ContentView: View {
             }
             .buttonStyle(.plain)
             .disabled(!isEnabled)
+            if phase == .idle {
+                Text("Tap do it, then open TikTok immediately and keep it open until injection finishes.")
+                    .font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+                    .padding(.top, 12)
+            }
             if phase == .failed && !failureDetail.isEmpty {
                 Text(failureDetail)
                     .font(.footnote.monospaced())
@@ -70,9 +79,23 @@ struct ContentView: View {
         }
     }
 
+    private func endBackgroundTask() {
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+    }
+
     private func run() {
         guard isEnabled else { return }
         phase = .kaslr
+        // Keep Demo alive briefly while it runs in the background after the
+        // user switches to TikTok; the injection work completes there.
+        endBackgroundTask()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(
+            withName: "TikTok injection") {
+            endBackgroundTask()
+        }
         // Long exploit phases: keep the display from sleeping mid-run.
         UIApplication.shared.isIdleTimerDisabled = true
         RemoteCallRun { newPhase in
@@ -82,17 +105,9 @@ struct ContentView: View {
                     if mapped == .failed {
                         failureDetail = Self.readFailureDetail()
                         UIApplication.shared.isIdleTimerDisabled = false
+                        endBackgroundTask()
                     } else if mapped == .done {
-                        // Drop to the Home Screen so the SpringBoard overlay
-                        // is what remains on screen, then exit the app.
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 1) {
-                            UIApplication.shared.perform(
-                                NSSelectorFromString("suspend"))
-                            DispatchQueue.main.asyncAfter(
-                                deadline: .now() + 0.5) {
-                                exit(0)
-                            }
-                        }
+                        endBackgroundTask()
                     }
                 }
             }
