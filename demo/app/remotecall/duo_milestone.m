@@ -11913,6 +11913,11 @@ static BOOL RCDuoInjectDylibBodyLocal(
     BOOL fileExecOK = NO;
     {
         uint64_t remapFn = 0, taskSelfSym = 0, openFn = 0, fcntlFn = 0;
+        uint64_t machVmProtectFn = 0;
+        (void)RCDuoResolveRemoteSymbol("mach_vm_protect", &machVmProtectFn, NULL);
+        if (!machVmProtectFn)
+            (void)RCDuoResolveRemoteSymbol("_kernelrpc_mach_vm_protect_trap",
+                                           &machVmProtectFn, NULL);
         (void)RCDuoResolveRemoteSymbol("mach_vm_remap_new", &remapFn, NULL);
         if (!remapFn)
             (void)RCDuoResolveRemoteSymbol("_kernelrpc_mach_vm_remap_new",
@@ -12184,36 +12189,33 @@ static BOOL RCDuoInjectDylibBodyLocal(
                                 RCLog(logger,
                                       @"RC DUO INJECT file_probe step=entry_flags_readback ok=1 value=0x%016llx",
                                       (unsigned long long)rb);
+                                /* Call mach_vm_protect directly instead of libc
+                                 * mprotect: the libc mprotect path runs the MACF
+                                 * proc_check_mprotect hook (AMFI) before
+                                 * vm_map_protect, which can return EACCES even
+                                 * when the entry max_protection now allows EXEC. */
                                 uint64_t mprotRet = ~0ULL;
-                                BOOL mprotDispOK = mprotectFn &&
+                                BOOL mprotDispOK = machVmProtectFn &&
                                     RCDuoRemoteDispatch(signer, targetThread,
                                         targetOriginalOptions, exceptionPort,
-                                        pending, pendingActive, mprotectFn,
-                                        (uint64_t[]){ fileMap, 0x34000, 5 }, 3,
-                                        NULL, 0, &mprotRet, logger,
-                                        &operationError,
-                                        @"file-probe-mprotect-rx");
-                                uint32_t mprotErrno = 0;
-                                if (mprotDispOK && mprotRet == ~0ULL && errnoFn) {
-                                    uint64_t errnoPtr = 0;
-                                    if (RCDuoCallRemote(signer, targetThread,
-                                            targetOriginalOptions,
-                                            exceptionPort, pending, pendingActive,
-                                            errnoFn, 0, 0, 0, 0, &errnoPtr,
-                                            logger, NULL,
-                                            @"file-probe-mprotect-errno")) {
-                                        errnoPtr &= kDuoUserVAMask;
-                                        uint8_t eb[4] = {0};
-                                        if (errnoPtr && RCDuoReadTargetMemoryViaAperture(
-                                                targetProc, errnoPtr, eb, 4,
-                                                logger, NULL))
-                                            memcpy(&mprotErrno, eb, 4);
-                                    }
-                                }
+                                        pending, pendingActive, machVmProtectFn,
+                                        (uint64_t[]){ taskPort, fileMap, 0x34000,
+                                            0, 5 }, 5, NULL, 0, &mprotRet,
+                                        logger, &operationError,
+                                        @"file-probe-mach-vm-protect-rx");
                                 RCLog(logger,
-                                      @"RC DUO INJECT file_probe step=mprotect_rx disp=%d ret=0x%llx errno=%u",
+                                      @"RC DUO INJECT file_probe step=mach_vm_protect_rx disp=%d kr=0x%llx",
                                       mprotDispOK,
-                                      (unsigned long long)mprotRet, mprotErrno);
+                                      (unsigned long long)mprotRet);
+                                uint64_t postFq = 0;
+                                if (RCRead64(entry + foff, &postFq, NULL,
+                                             @"probe entry flags post")) {
+                                    uint32_t pf = (uint32_t)postFq;
+                                    RCLog(logger,
+                                          @"RC DUO INJECT file_probe step=entry_flags_post off=0x%x value=0x%08x prot=%u max=%u",
+                                          foff, pf, (pf >> 4) & 7,
+                                          (pf >> 8) & 0xf);
+                                }
                                 if (mprotDispOK && mprotRet == 0) {
                                     uint64_t callArgs[4] = { 0x1234, 0, 0, 0 };
                                     uint64_t shellRet = 0;
