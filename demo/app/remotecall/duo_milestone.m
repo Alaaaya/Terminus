@@ -12060,77 +12060,55 @@ static BOOL RCDuoInjectDylibBodyLocal(
                               (unsigned long long)vmMap,
                               (unsigned long long)dump00,
                               (unsigned long long)dump08);
-                        /* vm_map_enter() runs SAVE_HINT_MAP_WRITE(map,
-                         * new_entry) right after linking the mmap entry, so
-                         * map->hint should point at our file mapping. pmap is
-                         * confirmed at 0x58 on 24A446. Runtime probe showed
-                         * default_range.min_address at 0x98 (matches map
-                         * min) and vmu1 zero at 0xd8, so hint is at 0xe0.
-                         * Only read a handful of qwords: each ANE read costs
-                         * seconds and a long entry walk exhausts ANE models. */
-                        uint64_t candidates[6] = {0};
-                        unsigned nCand = 0;
-                        const uint32_t hintOffs[2] = { 0xe0, 0xe8 };
-                        for (unsigned hi = 0; hi < 2 && nCand < 6; ++hi) {
-                            uint64_t rawHint = 0;
-                            if (!RCRead64(vmMap + hintOffs[hi], &rawHint,
-                                          NULL, @"probe vm hint")) {
-                                RCLog(logger,
-                                      @"RC DUO INJECT file_probe step=vm_hint off=0x%x read_failed=1",
-                                      hintOffs[hi]);
-                                continue;
-                            }
-                            uint64_t hint = RCPointerForAccess(rawHint);
-                            RCLog(logger,
-                                  @"RC DUO INJECT file_probe step=vm_hint off=0x%x raw=0x%016llx ptr=0x%016llx",
-                                  hintOffs[hi],
-                                  (unsigned long long)rawHint,
-                                  (unsigned long long)hint);
-                            if (RCIsKernelPointer(hint) && hint != vmMap)
-                                candidates[nCand++] = hint;
-                        }
+                        /* Scan the middle of struct _vm_map for a pointer
+                         * to our mmap vm_map_entry. Known runtime layout on
+                         * 24A446: ranges at 0x98..0xc0 (user VAs) and
+                         * 0xd8/0xe0/0xe8 are zero (vmu1/extra). Each ANE
+                         * qword read costs seconds, so skip known fields and
+                         * validate only kernel-looking pointers by checking
+                         * their start/end range against fileMap. */
                         uint64_t ep1 = RCPointerForAccess(dump08);
-                        if (RCIsKernelPointer(ep1) && ep1 != vmMap)
-                            candidates[nCand++] = ep1;
                         uint64_t ep0 = RCPointerForAccess(dump00);
-                        if (RCIsKernelPointer(ep0) && ep0 != vmMap &&
-                            ep0 != ep1)
-                            candidates[nCand++] = ep0;
-                        RCLog(logger,
-                              @"RC DUO INJECT file_probe step=vm_candidates n=%u c0=0x%016llx c1=0x%016llx c2=0x%016llx c3=0x%016llx",
-                              nCand,
-                              (unsigned long long)(nCand > 0 ? candidates[0] : 0),
-                              (unsigned long long)(nCand > 1 ? candidates[1] : 0),
-                              (unsigned long long)(nCand > 2 ? candidates[2] : 0),
-                              (unsigned long long)(nCand > 3 ? candidates[3] : 0));
-                        for (unsigned ci = 0; ci < nCand && !entry; ++ci) {
-                            uint64_t cand = candidates[ci];
-                            uint64_t st = 0, en = 0;
-                            if (!RCRead64(cand + 0x10, &st, NULL,
-                                          @"probe cand start")) {
-                                RCLog(logger,
-                                      @"RC DUO INJECT file_probe step=vm_cand ci=%u ptr=0x%016llx read_failed=1",
-                                      ci, (unsigned long long)cand);
+                        unsigned scanIdx = 0;
+                        for (uint32_t off = 0x88; off <= 0x1a0 && !entry;
+                             off += 8) {
+                            if ((off >= 0x98 && off <= 0xc0) ||
+                                off == 0xd8 || off == 0xe0 || off == 0xe8)
                                 continue;
-                            }
-                            if (!RCRead64(cand + 0x18, &en, NULL,
-                                          @"probe cand end")) {
+                            uint64_t raw = 0;
+                            if (!RCRead64(vmMap + off, &raw, NULL,
+                                          @"probe scan field")) {
                                 RCLog(logger,
-                                      @"RC DUO INJECT file_probe step=vm_cand ci=%u ptr=0x%016llx start=0x%016llx end_read_failed=1",
-                                      ci, (unsigned long long)cand,
-                                      (unsigned long long)st);
+                                      @"RC DUO INJECT file_probe step=vm_field off=0x%x idx=%u read_failed=1",
+                                      off, scanIdx++);
                                 continue;
                             }
                             RCLog(logger,
-                                  @"RC DUO INJECT file_probe step=vm_cand ci=%u ptr=0x%016llx start=0x%016llx end=0x%016llx",
-                                  ci, (unsigned long long)cand,
+                                  @"RC DUO INJECT file_probe step=vm_field off=0x%x idx=%u raw=0x%016llx",
+                                  off, scanIdx++, (unsigned long long)raw);
+                            uint64_t ptr = RCPointerForAccess(raw);
+                            if (!RCIsKernelPointer(ptr) || ptr == vmMap ||
+                                ptr == ep0 || ptr == ep1) continue;
+                            uint64_t st = 0, en = 0;
+                            if (!RCRead64(ptr + 0x10, &st, NULL,
+                                          @"probe scan start") ||
+                                !RCRead64(ptr + 0x18, &en, NULL,
+                                          @"probe scan end")) {
+                                RCLog(logger,
+                                      @"RC DUO INJECT file_probe step=vm_ptr off=0x%x ptr=0x%016llx read_failed=1",
+                                      off, (unsigned long long)ptr);
+                                continue;
+                            }
+                            RCLog(logger,
+                                  @"RC DUO INJECT file_probe step=vm_ptr off=0x%x ptr=0x%016llx start=0x%016llx end=0x%016llx",
+                                  off, (unsigned long long)ptr,
                                   (unsigned long long)st,
                                   (unsigned long long)en);
                             if (st < en && fileMap >= st && fileMap < en) {
-                                entry = cand;
+                                entry = ptr;
                                 RCLog(logger,
-                                      @"RC DUO INJECT file_probe step=vm_entry_hit ci=%u entry=0x%016llx start=0x%016llx end=0x%016llx",
-                                      ci, (unsigned long long)entry,
+                                      @"RC DUO INJECT file_probe step=vm_entry_hit off=0x%x entry=0x%016llx start=0x%016llx end=0x%016llx",
+                                      off, (unsigned long long)entry,
                                       (unsigned long long)st,
                                       (unsigned long long)en);
                             }
