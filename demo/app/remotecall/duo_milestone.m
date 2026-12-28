@@ -714,6 +714,25 @@ static uint64_t RCPointerForAccess(uint64_t raw) {
     return canonical;
 }
 
+/* Strict check for a pointer value read out of kernel memory before it is
+ * ever dereferenced. RCCanonicalize() treats any value with bit 38 set as a
+ * negative kernel address on the 39-bit 24A446 layout, so a user VA like
+ * 0x7a81760000 became 0xfffffffa81760000 and the ANE read of +0x10 caused a
+ * kernel data abort in AppleH16ANEInterface. Require the raw qword to already
+ * be sign-extended kernel canonical (all top bits set) and never rewrite a
+ * user half-range value into a kernel pointer. */
+static uint64_t RCDuoSafeKernelPointer(uint64_t raw) {
+    if (!raw) return 0;
+    if (RCIsOldKernelVALayout()) {
+        if ((raw & UINT64_C(0xffffff8000000000)) !=
+            UINT64_C(0xffffff8000000000)) return 0;
+        return raw;
+    }
+    if ((raw & UINT64_C(0xfffffc0000000000)) !=
+        UINT64_C(0xfffffc0000000000)) return 0;
+    return raw;
+}
+
 BOOL RCDuoWorkerIsKernelPointer(uint64_t value) {
     return RCIsKernelPointer(value);
 }
@@ -12080,7 +12099,7 @@ static BOOL RCDuoInjectDylibBodyLocal(
                                   @"RC DUO INJECT file_probe step=hdr_dump off=0x%x raw=0x%016llx",
                                   off, (unsigned long long)raw);
                         }
-                        uint64_t firstEntry = RCPointerForAccess(dump00);
+                        uint64_t firstEntry = RCDuoSafeKernelPointer(dump00);
                         if (RCIsKernelPointer(firstEntry)) {
                             const uint32_t eoffs[] = { 0x00, 0x08, 0x20, 0x28,
                                 0x30, 0x38, 0x40, 0x48, 0x50 };
