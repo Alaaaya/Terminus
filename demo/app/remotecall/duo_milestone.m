@@ -12063,13 +12063,14 @@ static BOOL RCDuoInjectDylibBodyLocal(
                         /* vm_map_enter() runs SAVE_HINT_MAP_WRITE(map,
                          * new_entry) right after linking the mmap entry, so
                          * map->hint should point at our file mapping. pmap is
-                         * confirmed at 0x58 on 24A446; hint is +0x80 after
-                         * pmap with CONFIG_MAP_RANGES (0xd8) or 0x98 without.
+                         * confirmed at 0x58 on 24A446. Runtime probe showed
+                         * default_range.min_address at 0x98 (matches map
+                         * min) and vmu1 zero at 0xd8, so hint is at 0xe0.
                          * Only read a handful of qwords: each ANE read costs
                          * seconds and a long entry walk exhausts ANE models. */
                         uint64_t candidates[6] = {0};
                         unsigned nCand = 0;
-                        const uint32_t hintOffs[2] = { 0xd8, 0x98 };
+                        const uint32_t hintOffs[2] = { 0xe0, 0xe8 };
                         for (unsigned hi = 0; hi < 2 && nCand < 6; ++hi) {
                             uint64_t rawHint = 0;
                             if (!RCRead64(vmMap + hintOffs[hi], &rawHint,
