@@ -12055,10 +12055,9 @@ static BOOL RCDuoInjectDylibBodyLocal(
                           (unsigned long long)rootRaw,
                           (unsigned long long)rootPtr);
                     if (rootPtr) {
-                        const int32_t rels[] = { -0x20, -0x18, -0x10, -0x8,
-                            0x00, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30,
-                            0x38, 0x40, 0x48, 0x50 };
-                        uint64_t rv[15] = {0};
+                        const int32_t rels[] = { -0x10, -0x8, 0x00, 0x08,
+                            0x10, 0x18 };
+                        uint64_t rv[6] = {0};
                         for (unsigned ri = 0;
                              ri < sizeof(rels)/sizeof(rels[0]); ++ri) {
                             uint64_t raw = 0;
@@ -12081,14 +12080,14 @@ static BOOL RCDuoInjectDylibBodyLocal(
                              ((en) & UINT64_C(0x3fff)) == 0)
                         int layout = 0; /* 1: store@node, entry=node-0x20;
                                           2: entry base @node */
-                        if (RC_PROBE_RANGE_OK(rv[2], rv[3])) layout = 1;
-                        else if (RC_PROBE_RANGE_OK(rv[6], rv[7])) layout = 2;
+                        if (RC_PROBE_RANGE_OK(rv[0], rv[1])) layout = 1;
+                        else if (RC_PROBE_RANGE_OK(rv[4], rv[5])) layout = 2;
                         RCLog(logger,
                               @"RC DUO INJECT file_probe step=root_layout layout=%d a_start=0x%016llx a_end=0x%016llx b_start=0x%016llx b_end=0x%016llx",
-                              layout, (unsigned long long)rv[2],
-                              (unsigned long long)rv[3],
-                              (unsigned long long)rv[6],
-                              (unsigned long long)rv[7]);
+                              layout, (unsigned long long)rv[0],
+                              (unsigned long long)rv[1],
+                              (unsigned long long)rv[4],
+                              (unsigned long long)rv[5]);
                         uint64_t entry = 0;
                         if (layout) {
                             uint64_t node = rootPtr;
