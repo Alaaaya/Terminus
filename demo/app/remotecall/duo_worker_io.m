@@ -300,9 +300,17 @@ static BOOL RCIOExchange(RCDuoWorkerIO *io, RCDuoWorkerOp operation,
         .length = (uint32_t)length,
     };
     RCDuoWorkerReply reply = {0};
+    unsigned replyTimeoutMs = 60000;
+    if (operation == RCDuoWorkerOpReadSessionEnd) {
+        replyTimeoutMs = 15000;
+    } else if (operation == RCDuoWorkerOpQuiesce) {
+        replyTimeoutMs = 190000;
+    }
     BOOL exchanged =
-        RCIOTransfer(io->fd, &request, sizeof(request), YES) &&
-        RCIOTransfer(io->fd, &reply, sizeof(reply), NO);
+        RCIOTransferTimedNonblocking(io->fd, &request, sizeof(request),
+                                     YES, 10000) &&
+        RCIOTransferTimedNonblocking(io->fd, &reply, sizeof(reply),
+                                     NO, replyTimeoutMs);
     uint32_t expectedReplyLength =
         operation == RCDuoWorkerOpRead && reply.status == KRWStatusOK ?
             (uint32_t)length : 0;

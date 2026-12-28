@@ -13016,9 +13016,12 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
         @"RC DUO INJECT fields_ready=1 info=0x%016llx code=0x%016llx",
         armedMachInfo, armedCode);
 
-    if (!RCReadSessionEnd(&operationError,
-                          @"remote-call discovery")) goto cleanup;
-    readSessionOpen = NO;
+    /* Ending the bulk read session here has been flaky: ANE teardown can
+     * stall inside the worker for >90s and trigger the watchdog. Keep the
+     * bulk session open through the TRO dance (the worker stays responsive)
+     * and let the normal cleanup path end it after the probe. */
+    RCLog(logger,
+          @"RC DUO INJECT pre_tro_read_session_end skipped=1 reason=ane-teardown-flaky");
 
     // In particular, drain the model that read targetTro+exc_actions before
     // thread_set_exception_ports can retire that threads_ro allocation.
