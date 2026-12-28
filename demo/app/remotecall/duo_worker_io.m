@@ -443,11 +443,15 @@ BOOL RCDuoWorkerIORead(RCDuoWorkerIO *io, uint64_t address,
 }
 
 BOOL RCDuoWorkerIOReadSessionBegin(RCDuoWorkerIO *io, NSError **error) {
-    if (!io || io->fd < 0 || io->readSessionActive ||
-        io->pendingScriptSequence) {
+    if (!io || io->fd < 0 || io->pendingScriptSequence) {
         if (error) *error = RCIOError(19,
             @"invalid worker read-session begin");
         return NO;
+    }
+    if (io->readSessionActive) {
+        /* Idempotent: the pre-TRO end is skipped to avoid flaky ANE
+         * teardown, so later phases may begin the same still-open session. */
+        return YES;
     }
     BOOL began = RCIOExchangeRetried(
         io, RCDuoWorkerOpReadSessionBegin, 0, 0, NULL, 0, error);
