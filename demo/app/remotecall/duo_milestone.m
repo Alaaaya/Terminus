@@ -11811,7 +11811,7 @@ static BOOL RCDuoOverlayProbe(
             "setFont:", 1, font, 0, &dummy, logger, error, @"ov-set-font")) return NO;
     if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, NSValue,
-            "valueWithBytes:withObjCType:", 2, scratch + 0x100, scratch + 0x60,
+            "valueWithBytes:objCType:", 2, scratch + 0x100, scratch + 0x60,
             &value, logger, error, @"ov-value")) return NO;
     if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, NSString,
