@@ -11821,17 +11821,54 @@ static BOOL RCDuoOverlayProbe(
             exceptionPort, pending, pendingActive, msgSend, lbl,
             "setValue:forKey:", 2, value, keyStr, &dummy,
             logger, error, @"ov-set-frame")) return NO;
+    /* View-hierarchy mutations must run on the main thread: calling
+     * -addSubview: from the hijacked timer thread killed TikTok. Hop to the
+     * main thread's run loop with performSelector:onThread:withObject:waitUntilDone:. */
+    uint64_t NSThreadCls = RCDuoClass(signer, "NSThread");
+    uint64_t threadMain = 0, dummy2 = 0;
+    if (!NSThreadCls) {
+        if (error) *error = RCError(301, @"NSThread translation failed");
+        return NO;
+    }
     if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSThreadCls,
+            "mainThread", 0, 0, 0, &threadMain, logger, error,
+            @"ov-main-thread")) return NO;
+    uint64_t selRegisterNameFn = 0;
+    if (!RCDuoResolveRemoteSymbol("sel_registerName", &selRegisterNameFn, error) ||
+        !selRegisterNameFn) return NO;
+    static const char *selNames[3] = {
+        "addSubview:", "bringSubviewToFront:", "setNeedsDisplay"
+    };
+    uint64_t selValues[3] = { 0, 0, 0 };
+    for (int si = 0; si < 3; ++si) {
+        uint64_t nameAt = scratch + 0x120 + (uint64_t)si * 0x20;
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, nameAt,
+                (const uint8_t *)selNames[si], strlen(selNames[si]) + 1,
+                setjmpFn, logger, error)) return NO;
+        if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, selRegisterNameFn,
+                nameAt, 0, 0, 0, &selValues[si], logger, error,
+                @"ov-sel-register")) return NO;
+        RCLog(logger, @"RC DUO OVERLAY call=ov-sel-register idx=%d sel=%s ok=1 ret=0x%016llx",
+              si, selNames[si], (unsigned long long)selValues[si]);
+    }
+    if (!RCDuoRemoteMessage(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, win,
-            "addSubview:", 1, lbl, 0, &dummy, logger, error, @"ov-add")) return NO;
-    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            "performSelector:onThread:withObject:waitUntilDone:", 4,
+            selValues[0], threadMain, lbl, 1, &dummy2, logger, error)) return NO;
+    RCLog(logger, @"RC DUO OVERLAY call=ov-add sel=addSubview: ok=1");
+    if (!RCDuoRemoteMessage(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, win,
-            "bringSubviewToFront:", 1, lbl, 0, &dummy,
-            logger, error, @"ov-front")) return NO;
-    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            "performSelector:onThread:withObject:waitUntilDone:", 4,
+            selValues[1], threadMain, lbl, 1, &dummy2, logger, error)) return NO;
+    RCLog(logger, @"RC DUO OVERLAY call=ov-front sel=bringSubviewToFront: ok=1");
+    if (!RCDuoRemoteMessage(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, lbl,
-            "setNeedsDisplay", 0, 0, 0, &dummy,
-            logger, error, @"ov-needs-display")) return NO;
+            "performSelector:onThread:withObject:waitUntilDone:", 4,
+            selValues[2], threadMain, 0, 1, &dummy2, logger, error)) return NO;
+    RCLog(logger, @"RC DUO OVERLAY call=ov-needs-display sel=setNeedsDisplay ok=1");
     RCLog(logger, @"RC DUO OVERLAY step=done win=0x%016llx label=0x%016llx",
           (unsigned long long)win, (unsigned long long)lbl);
     return YES;
