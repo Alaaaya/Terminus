@@ -11696,6 +11696,147 @@ static void RCDuoLogRemoteDlerror(
     }
 }
 
+static BOOL RCDuoOverlayCall(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t msgSend, uint64_t receiver, const char *selector,
+    NSUInteger argc, uint64_t a1, uint64_t a2, uint64_t *result,
+    krw_log_block_t logger, NSError **error, NSString *label) {
+    uint64_t out = 0;
+    BOOL ok = RCDuoRemoteMessage(signer, targetThread, targetOriginalOptions,
+        exceptionPort, pending, pendingActive, msgSend, receiver, selector,
+        argc, a1, a2, 0, 0, &out, logger, error);
+    RCLog(logger, @"RC DUO OVERLAY call=%@ sel=%s ok=%d ret=0x%016llx",
+          label, selector, ok, (unsigned long long)out);
+    if (ok && result) *result = out;
+    return ok;
+}
+
+static BOOL RCDuoOverlayProbe(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t setjmpFn, uint64_t mallocFn,
+    krw_log_block_t logger, NSError **error) {
+    uint64_t msgSend = 0;
+    if (!RCDuoResolveRemoteSymbol("objc_msgSend", &msgSend, error) || !msgSend)
+        return NO;
+    uint64_t scratch = 0;
+    if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, mallocFn, 0x400, 0, 0, 0,
+            &scratch, logger, error, @"overlay-scratch")) return NO;
+    scratch &= kDuoUserVAMask;
+    if (!scratch) {
+        if (error) *error = RCError(300, @"overlay scratch malloc returned null");
+        return NO;
+    }
+    RCLog(logger, @"RC DUO OVERLAY step=scratch addr=0x%016llx",
+          (unsigned long long)scratch);
+    static const struct { uint64_t off; const char *text; size_t len; } strings[] = {
+        { 0x00, "MirsaLiveEdit", 14 },
+        { 0x20, "frame", 6 },
+        { 0x30, "UIFontTextStyleHeadline", 24 },
+        { 0x60, "CGRect", 7 },
+    };
+    for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); ++i) {
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, scratch + strings[i].off,
+                (const uint8_t *)strings[i].text, strings[i].len,
+                setjmpFn, logger, error)) {
+            RCLog(logger, @"RC DUO OVERLAY step=spill_string failed off=0x%llx",
+                  (unsigned long long)strings[i].off);
+            return NO;
+        }
+    }
+    double rect[4] = { 20.0, 140.0, 350.0, 60.0 };
+    if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, scratch + 0x80,
+            (const uint8_t *)rect, sizeof(rect), setjmpFn, logger, error)) {
+        RCLog(logger, @"RC DUO OVERLAY step=spill_rect failed");
+        return NO;
+    }
+    uint64_t UIApplication = RCDuoClass(signer, "UIApplication");
+    uint64_t UILabel       = RCDuoClass(signer, "UILabel");
+    uint64_t NSValue       = RCDuoClass(signer, "NSValue");
+    uint64_t UIFont        = RCDuoClass(signer, "UIFont");
+    uint64_t NSString      = RCDuoClass(signer, "NSString");
+    uint64_t UIColor       = RCDuoClass(signer, "UIColor");
+    if (!UIApplication || !UILabel || !NSValue || !UIFont || !NSString || !UIColor) {
+        if (error) *error = RCError(301, @"overlay class translation failed");
+        return NO;
+    }
+    uint64_t app = 0, windows = 0, win = 0, lbl = 0;
+    uint64_t labelStr = 0, font = 0, color = 0, value = 0, keyStr = 0;
+    uint64_t headlineStr = 0, dummy = 0;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, UIApplication,
+            "sharedApplication", 0, 0, 0, &app, logger, error, @"ov-app")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, app,
+            "windows", 0, 0, 0, &windows, logger, error, @"ov-windows")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, windows,
+            "firstObject", 0, 0, 0, &win, logger, error, @"ov-win")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, UILabel,
+            "new", 0, 0, 0, &lbl, logger, error, @"ov-label")) return NO;
+    if (!app || !windows || !win || !lbl) {
+        if (error) *error = RCError(302, @"overlay app/window/label was nil");
+        return NO;
+    }
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSString,
+            "stringWithUTF8String:", 1, scratch + 0x00, 0, &labelStr,
+            logger, error, @"ov-text-string")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, lbl,
+            "setText:", 1, labelStr, 0, &dummy, logger, error, @"ov-set-text")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, UIColor,
+            "labelColor", 0, 0, 0, &color, logger, error, @"ov-color")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, lbl,
+            "setTextColor:", 1, color, 0, &dummy, logger, error, @"ov-set-color")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSString,
+            "stringWithUTF8String:", 1, scratch + 0x30, 0, &headlineStr,
+            logger, error, @"ov-headline-string")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, UIFont,
+            "preferredFontForTextStyle:", 1, headlineStr, 0, &font,
+            logger, error, @"ov-font")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, lbl,
+            "setFont:", 1, font, 0, &dummy, logger, error, @"ov-set-font")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSValue,
+            "valueWithBytes:withObjCType:", 2, scratch + 0x80, scratch + 0x60,
+            &value, logger, error, @"ov-value")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, NSString,
+            "stringWithUTF8String:", 1, scratch + 0x20, 0, &keyStr,
+            logger, error, @"ov-key-string")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, lbl,
+            "setValue:forKey:", 2, value, keyStr, &dummy,
+            logger, error, @"ov-set-frame")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, win,
+            "addSubview:", 1, lbl, 0, &dummy, logger, error, @"ov-add")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, win,
+            "bringSubviewToFront:", 1, lbl, 0, &dummy,
+            logger, error, @"ov-front")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, lbl,
+            "setNeedsDisplay", 0, 0, 0, &dummy,
+            logger, error, @"ov-needs-display")) return NO;
+    RCLog(logger, @"RC DUO OVERLAY step=done win=0x%016llx label=0x%016llx",
+          (unsigned long long)win, (unsigned long long)lbl);
+    return YES;
+}
+
 static BOOL RCDuoInjectDylibBodyLocal(
     RCDuoPACSigner *signer, uint64_t targetThread,
     uint64_t targetOriginalOptions, mach_port_t exceptionPort,
@@ -11906,6 +12047,20 @@ static BOOL RCDuoInjectDylibBodyLocal(
             exceptionPort, pending, pendingActive, pathBuffer,
             (const uint8_t *)(uintptr_t)pathBuf, strlen(pathBuf) + 1,
             setjmpFn, logger, &operationError)) goto cleanup;
+
+    /* RemoteCall overlay probe (step 1 of the tweak path). */
+    {
+        NSError *overlayError = nil;
+        if (RCDuoOverlayProbe(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, setjmpFn, mallocFn,
+                logger, &overlayError)) {
+            RCLog(logger, @"RC DUO OVERLAY probe=PASS");
+        } else {
+            RCLog(logger, @"RC DUO OVERLAY probe=FAIL error=%@",
+                  overlayError.localizedDescription ?: @"unknown");
+        }
+        operationError = nil;
+    }
 
     /* Probe whether a validly-signed file (the staged dylib) can be mapped
      * executable via mach_vm_remap_new(copy=TRUE) without AMFI's LV mmap hook.
