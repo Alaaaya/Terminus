@@ -12700,6 +12700,8 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     uint64_t timerThread = 0, timerPrev = 0;
     uint64_t timerReportThread = 0, timerReportPrev = 0;
     uint64_t timerPlainThread = 0, timerPlainPrev = 0;
+    uint64_t timerPlainOldThread = 0, timerPlainOldPrev = 0;
+    uint32_t timerPlainOldCtid = 0, timerPlainOldState = 0;
     uint32_t selectedCtid = 0, selectedState = 0;
     uint32_t runnableCtid = 0, runnableState = 0;
     uint32_t timerCtid = 0, timerState = 0;
@@ -12707,6 +12709,7 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     uint32_t timerPlainCtid = 0, timerPlainState = 0;
     unsigned runnableIndex = 0, timerIndex = 0;
     unsigned timerReportIndex = 0, timerPlainIndex = 0;
+    unsigned timerPlainOldIndex = 0;
     int selectedScore = -1;
     unsigned scannedThreads = 0;
     for (unsigned scanIndex = 0; scanIndex < 128 &&
@@ -12799,6 +12802,13 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
                 timerPlainCtid = scanCtid;
                 timerPlainState = scanState;
                 timerPlainIndex = scanIndex;
+                if (!timerPlainOldThread && scanIndex >= 3) {
+                    timerPlainOldThread = scanThread;
+                    timerPlainOldPrev = rawPrev;
+                    timerPlainOldCtid = scanCtid;
+                    timerPlainOldState = scanState;
+                    timerPlainOldIndex = scanIndex;
+                }
             }
         }
         if (!nextThread || nextThread == scanThread) break;
@@ -12811,10 +12821,27 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
      * thread (indices 1..2 in TikTok hung the UI).  Prefer the newest plain
      * timer-armed waiter at index >= 3; fall back to newer report waiters,
      * then generic timer waiters, and keep runnable as a last resort. */
+    BOOL havePlainOld = timerPlainOldThread != 0 &&
+        timerPlainOldIndex >= 3;
     BOOL havePlain = timerPlainThread != 0 && timerPlainIndex >= 3;
     BOOL haveReport = timerReportThread != 0 && timerReportIndex >= 3;
     BOOL haveTimer = timerThread != 0 && timerIndex >= 3;
-    if (havePlain) {
+    if (havePlainOld) {
+        /* Prefer the oldest plain timer waiter (lowest scan index >= 3):
+         * it is a long-lived framework thread, unlike a freshly spawned
+         * dispatch timer thread that may exit mid-TRO and trip the zone
+         * "element modified after free" check when the AST word is written. */
+        selectedThread = timerPlainOldThread;
+        selectedPrev = timerPlainOldPrev;
+        selectedCtid = timerPlainOldCtid;
+        selectedState = timerPlainOldState;
+        selectedScore = 2;
+        targetPick = "oldest-timer-plain";
+        RCLog(logger,
+              @"RC DUO THREADS oldest_timer index=%u report=0 thread=0x%016llx ctid=0x%x state=0x%x",
+              timerPlainOldIndex, (unsigned long long)selectedThread,
+              selectedCtid, selectedState);
+    } else if (havePlain) {
         selectedThread = timerPlainThread;
         selectedPrev = timerPlainPrev;
         selectedCtid = timerPlainCtid;
@@ -13170,6 +13197,29 @@ static BOOL RCRunDuoRemoteCall(BOOL runOverlay,
     // thread_set_exception_ports can retire that threads_ro allocation.
     if (!RCQuiesceTransport(180000, logger, &operationError, @"pre-tro")) {
         goto cleanup;
+    }
+    {
+        uint64_t liveTro = 0, liveOwner = 0;
+        uint32_t liveCtid = 0;
+        BOOL liveRead = RCReadPointer(targetThread + o->thread_t_tro,
+                                      &liveTro, NULL, @"live thread tro") &&
+            RCReadPointer(targetTro + o->thread_ro_owner, &liveOwner, NULL,
+                          @"live thread owner") &&
+            RCRead32(targetThread + o->thread_ctid, &liveCtid, NULL,
+                     @"live thread ctid");
+        BOOL liveOK = liveRead && liveTro == targetTro &&
+            liveOwner == targetThread && liveCtid == targetCtid;
+        RCLog(logger,
+              @"RC DUO INJECT thread_liveness ok=%d read=%d tro=0x%016llx/0x%016llx owner=0x%016llx/0x%016llx ctid=0x%x/0x%x",
+              liveOK, liveRead,
+              (unsigned long long)liveTro, (unsigned long long)targetTro,
+              (unsigned long long)liveOwner, (unsigned long long)targetThread,
+              liveCtid, targetCtid);
+        if (!liveOK) {
+            operationError = RCError(291,
+                @"target thread died before TRO/AST");
+            goto cleanup;
+        }
     }
 
     exception_mask_t masks = EXC_MASK_GUARD | EXC_MASK_BAD_ACCESS |
