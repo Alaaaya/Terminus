@@ -12048,18 +12048,24 @@ static BOOL RCDuoInjectDylibBodyLocal(
             (const uint8_t *)(uintptr_t)pathBuf, strlen(pathBuf) + 1,
             setjmpFn, logger, &operationError)) goto cleanup;
 
-    /* RemoteCall overlay probe (step 1 of the tweak path). */
+    /* RemoteCall overlay probe (step 1 of the tweak path).  Stop after the
+     * probe: the TXM file-mapping path below is known to be blocked by the
+     * SPTM-protected TXMAddressSpace page and would only crash the device. */
     {
         NSError *overlayError = nil;
-        if (RCDuoOverlayProbe(signer, targetThread, targetOriginalOptions,
-                exceptionPort, pending, pendingActive, setjmpFn, mallocFn,
-                logger, &overlayError)) {
+        BOOL overlayPassed = RCDuoOverlayProbe(signer, targetThread,
+            targetOriginalOptions, exceptionPort, pending, pendingActive,
+            setjmpFn, mallocFn, logger, &overlayError);
+        if (overlayPassed) {
             RCLog(logger, @"RC DUO OVERLAY probe=PASS");
-        } else {
-            RCLog(logger, @"RC DUO OVERLAY probe=FAIL error=%@",
-                  overlayError.localizedDescription ?: @"unknown");
+            success = YES;
+            goto cleanup;
         }
-        operationError = nil;
+        RCLog(logger, @"RC DUO OVERLAY probe=FAIL error=%@",
+              overlayError.localizedDescription ?: @"unknown");
+        operationError = overlayError ?: RCError(303,
+            @"overlay probe failed");
+        goto cleanup;
     }
 
     /* Probe whether a validly-signed file (the staged dylib) can be mapped
