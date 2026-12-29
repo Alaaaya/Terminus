@@ -11737,7 +11737,7 @@ static BOOL RCDuoOverlayProbe(
         { 0x00, "MirsaLiveEdit", 14 },
         { 0x20, "frame", 6 },
         { 0x30, "UIFontTextStyleHeadline", 24 },
-        { 0x60, "CGRect", 7 },
+        { 0x60, "{CGRect={CGPoint=dd}{CGSize=dd}}", 33 },
     };
     for (size_t i = 0; i < sizeof(strings) / sizeof(strings[0]); ++i) {
         if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
@@ -11751,7 +11751,7 @@ static BOOL RCDuoOverlayProbe(
     }
     double rect[4] = { 20.0, 140.0, 350.0, 60.0 };
     if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
-            exceptionPort, pending, pendingActive, scratch + 0x80,
+            exceptionPort, pending, pendingActive, scratch + 0x100,
             (const uint8_t *)rect, sizeof(rect), setjmpFn, logger, error)) {
         RCLog(logger, @"RC DUO OVERLAY step=spill_rect failed");
         return NO;
@@ -11811,7 +11811,7 @@ static BOOL RCDuoOverlayProbe(
             "setFont:", 1, font, 0, &dummy, logger, error, @"ov-set-font")) return NO;
     if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, NSValue,
-            "valueWithBytes:withObjCType:", 2, scratch + 0x80, scratch + 0x60,
+            "valueWithBytes:withObjCType:", 2, scratch + 0x100, scratch + 0x60,
             &value, logger, error, @"ov-value")) return NO;
     if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
             exceptionPort, pending, pendingActive, msgSend, NSString,
