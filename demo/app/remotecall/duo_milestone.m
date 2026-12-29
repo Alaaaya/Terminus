@@ -11874,6 +11874,209 @@ static BOOL RCDuoOverlayProbe(
     return YES;
 }
 
+static BOOL RCDuoSweepProbe(
+    RCDuoPACSigner *signer, uint64_t targetThread,
+    uint64_t targetOriginalOptions, mach_port_t exceptionPort,
+    RCDuoExceptionMessage *pending, BOOL *pendingActive,
+    uint64_t setjmpFn, uint64_t mallocFn,
+    krw_log_block_t logger, NSError **error) {
+    uint64_t msgSend = 0;
+    if (!RCDuoResolveRemoteSymbol("objc_msgSend", &msgSend, error) || !msgSend)
+        return NO;
+    uint64_t scratch = 0;
+    if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, mallocFn, 0x800, 0, 0, 0,
+            &scratch, logger, error, @"sweep-malloc")) return NO;
+    scratch &= kDuoUserVAMask;
+    if (!scratch) {
+        if (error) *error = RCError(310, @"sweep scratch malloc returned null");
+        return NO;
+    }
+    static const char *classNames[] = {
+        "UIApplication", "UIWindow", "UIView", "UILabel", "UITextField",
+        "UITextView", "UISlider", "UIButton", "UIPanGestureRecognizer",
+        "UILongPressGestureRecognizer", "UIAlertController", "NSThread",
+        "NSRunLoop", "NSValue", "NSMutableDictionary", "NSJSONSerialization",
+        "NSFileManager"
+    };
+    enum { kSweepClassCount = sizeof(classNames) / sizeof(classNames[0]) };
+    static const char *selNames[] = {
+        "isMainThread", "mainThread", "subviews", "count", "objectAtIndex:",
+        "dataWithJSONObject:options:error:", "writeToFile:atomically:",
+        "fileExistsAtPath:", "dictionary", "setObject:forKey:",
+        "performSelectorOnMainThread:withObject:waitUntilDone:",
+        "setText:", "setFont:", "setTextColor:", "frame", "setFrame:"
+    };
+    enum { kSweepSelCount = sizeof(selNames) / sizeof(selNames[0]) };
+    const uint64_t selBase = scratch + 0x220;
+    for (size_t i = 0; i < kSweepClassCount; ++i) {
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, scratch + i * 0x20,
+                (const uint8_t *)classNames[i], strlen(classNames[i]) + 1,
+                setjmpFn, logger, error)) return NO;
+    }
+    for (size_t i = 0; i < kSweepSelCount; ++i) {
+        if (!RCDuoRemoteSpill(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, selBase + i * 0x40,
+                (const uint8_t *)selNames[i], strlen(selNames[i]) + 1,
+                setjmpFn, logger, error)) return NO;
+    }
+    uint64_t classes[kSweepClassCount];
+    for (size_t i = 0; i < kSweepClassCount; ++i) {
+        classes[i] = RCDuoClass(signer, classNames[i]);
+        RCLog(logger, @"RC DUO SWEEP class=%s addr=0x%016llx",
+              classNames[i], (unsigned long long)classes[i]);
+    }
+    uint64_t selRegisterFn = 0;
+    if (!RCDuoResolveRemoteSymbol("sel_registerName", &selRegisterFn, error) ||
+        !selRegisterFn) return NO;
+    uint64_t sels[kSweepSelCount];
+    for (size_t i = 0; i < kSweepSelCount; ++i) {
+        uint64_t sel = 0;
+        if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, selRegisterFn,
+                selBase + i * 0x40, 0, 0, 0, &sel, logger, error,
+                @"sweep-sel-register")) return NO;
+        sels[i] = sel;
+        RCLog(logger, @"RC DUO SWEEP sel=%s address=0x%016llx",
+              selNames[i], (unsigned long long)sel);
+    }
+    uint64_t classGetInstanceMethodFn = 0, classGetClassMethodFn = 0;
+    (void)RCDuoResolveRemoteSymbol("class_getInstanceMethod",
+                                   &classGetInstanceMethodFn, NULL);
+    (void)RCDuoResolveRemoteSymbol("class_getClassMethod",
+                                   &classGetClassMethodFn, NULL);
+    static const struct { int cls; int sel; BOOL classMethod; } pairs[] = {
+        { 3, 11, NO }, { 3, 12, NO }, { 3, 13, NO }, { 3, 14, NO },
+        { 3, 15, NO }, { 4, 11, NO }, { 1, 2, NO }, { 1, 2, NO },
+        { 11, 0, YES }, { 11, 1, YES }, { 11, 10, NO },
+        { 15, 5, YES }, { 14, 8, YES }, { 14, 9, NO },
+        { 16, 7, NO }, { 16, 6, NO },
+    };
+    if (classGetInstanceMethodFn) {
+        for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+            if (pairs[i].classMethod) continue;
+            uint64_t method = 0;
+            if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                    exceptionPort, pending, pendingActive,
+                    classGetInstanceMethodFn, classes[pairs[i].cls],
+                    sels[pairs[i].sel], 0, 0, &method, logger, error,
+                    @"sweep-gim")) return NO;
+            RCLog(logger, @"RC DUO SWEEP instance cls=%s sel=%s found=%d",
+                  classNames[pairs[i].cls], selNames[pairs[i].sel],
+                  method != 0);
+        }
+    }
+    if (classGetClassMethodFn) {
+        for (size_t i = 0; i < sizeof(pairs) / sizeof(pairs[0]); ++i) {
+            if (!pairs[i].classMethod) continue;
+            uint64_t method = 0;
+            if (!RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                    exceptionPort, pending, pendingActive,
+                    classGetClassMethodFn, classes[pairs[i].cls],
+                    sels[pairs[i].sel], 0, 0, &method, logger, error,
+                    @"sweep-gcm")) return NO;
+            RCLog(logger, @"RC DUO SWEEP classmethod cls=%s sel=%s found=%d",
+                  classNames[pairs[i].cls], selNames[pairs[i].sel],
+                  method != 0);
+        }
+    }
+    uint64_t isMain = 0, threadMain = 0;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, classes[11],
+            "isMainThread", 0, 0, 0, &isMain, logger, error,
+            @"sweep-isMainThread")) return NO;
+    RCLog(logger, @"RC DUO SWEEP isMainThread_on_target_thread=%llu",
+          (unsigned long long)(isMain & 0xff));
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, classes[11],
+            "mainThread", 0, 0, 0, &threadMain, logger, error,
+            @"sweep-mainThread")) return NO;
+    uint64_t app = 0, windowsArr = 0, win = 0, subviews = 0, subCount = 0;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, classes[0],
+            "sharedApplication", 0, 0, 0, &app, logger, error,
+            @"sweep-app")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, app,
+            "windows", 0, 0, 0, &windowsArr, logger, error,
+            @"sweep-windows")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, windowsArr,
+            "firstObject", 0, 0, 0, &win, logger, error,
+            @"sweep-window")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, win,
+            "subviews", 0, 0, 0, &subviews, logger, error,
+            @"sweep-subviews")) return NO;
+    if (!RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+            exceptionPort, pending, pendingActive, msgSend, subviews,
+            "count", 0, 0, 0, &subCount, logger, error,
+            @"sweep-subviews-count")) return NO;
+    RCLog(logger, @"RC DUO SWEEP win=0x%016llx subviews=0x%016llx count=%llu",
+          (unsigned long long)win, (unsigned long long)subviews,
+          (unsigned long long)subCount);
+    uint64_t nsSearchFn = 0;
+    if (RCDuoResolveRemoteSymbol("NSSearchPathForDirectoriesInDomains",
+                                 &nsSearchFn, NULL) && nsSearchFn) {
+        uint64_t dirs = 0, docsDir = 0;
+        if (RCDuoCallRemote(signer, targetThread, targetOriginalOptions,
+                exceptionPort, pending, pendingActive, nsSearchFn, 9, 1, 1,
+                0, &dirs, logger, error, @"sweep-docs")) {
+            uint64_t dirsArr = dirs & kDuoUserVAMask;
+            if (dirsArr &&
+                RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+                    exceptionPort, pending, pendingActive, msgSend, dirsArr,
+                    "firstObject", 0, 0, 0, &docsDir, logger, error,
+                    @"sweep-docs-first")) {
+                RCLog(logger, @"RC DUO SWEEP docs_dir=0x%016llx",
+                      (unsigned long long)docsDir);
+                uint64_t dict = 0, valStr = 0, data = 0, wr = 0;
+                uint64_t dummy = 0;
+                (void)RCDuoOverlayCall(signer, targetThread,
+                    targetOriginalOptions, exceptionPort, pending,
+                    pendingActive, msgSend, classes[14], "dictionary",
+                    0, 0, 0, &dict, logger, error, @"sweep-dict");
+                uint64_t NSStringCls = RCDuoClass(signer, "NSString");
+                if (dict && NSStringCls) {
+                    RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+                        exceptionPort, pending, pendingActive, msgSend,
+                        NSStringCls, "stringWithUTF8String:", 1,
+                        selBase, 0, &valStr, logger, error, @"sweep-valstr");
+                    RCDuoOverlayCall(signer, targetThread, targetOriginalOptions,
+                        exceptionPort, pending, pendingActive, msgSend,
+                        dict, "setObject:forKey:", 2, valStr, valStr, &dummy,
+                        logger, error, @"sweep-dict-set");
+                    if (!RCDuoRemoteMessage(signer, targetThread,
+                            targetOriginalOptions, exceptionPort, pending,
+                            pendingActive, msgSend, classes[15],
+                            "dataWithJSONObject:options:error:", 3, dict, 0,
+                            0, 0, &data, logger, error)) {
+                        RCLog(logger, @"RC DUO SWEEP json_data=FAIL");
+                    } else {
+                        RCLog(logger, @"RC DUO SWEEP json_data=0x%016llx",
+                              (unsigned long long)data);
+                        if (!RCDuoRemoteMessage(signer, targetThread,
+                                targetOriginalOptions, exceptionPort, pending,
+                                pendingActive, msgSend, data,
+                                "writeToFile:atomically:", 2, docsDir, 1, 0, 0,
+                                &wr, logger, error)) {
+                            RCLog(logger, @"RC DUO SWEEP write_json=FAIL");
+                        } else {
+                            RCLog(logger, @"RC DUO SWEEP write_json=%llu",
+                                  (unsigned long long)(wr & 0xff));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        RCLog(logger, @"RC DUO SWEEP docs_dir=SKIP (symbol not found)");
+    }
+    RCLog(logger, @"RC DUO SWEEP step=done");
+    return YES;
+}
+
 static BOOL RCDuoInjectDylibBodyLocal(
     RCDuoPACSigner *signer, uint64_t targetThread,
     uint64_t targetOriginalOptions, mach_port_t exceptionPort,
@@ -12095,6 +12298,15 @@ static BOOL RCDuoInjectDylibBodyLocal(
             setjmpFn, mallocFn, logger, &overlayError);
         if (overlayPassed) {
             RCLog(logger, @"RC DUO OVERLAY probe=PASS");
+            NSError *sweepError = nil;
+            if (RCDuoSweepProbe(signer, targetThread, targetOriginalOptions,
+                    exceptionPort, pending, pendingActive, setjmpFn,
+                    mallocFn, logger, &sweepError)) {
+                RCLog(logger, @"RC DUO SWEEP probe=PASS");
+            } else {
+                RCLog(logger, @"RC DUO SWEEP probe=FAIL error=%@",
+                      sweepError.localizedDescription ?: @"unknown");
+            }
             success = YES;
             goto cleanup;
         }
